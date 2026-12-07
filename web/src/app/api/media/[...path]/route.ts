@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { getServerEnv } from '@/lib/server/env';
 import { getMediaRoot, getMimeType, resolveSafeMediaPath } from '@/lib/server/media';
 
 export const runtime = 'nodejs';
@@ -30,7 +31,8 @@ export async function GET(
   const totalSize = stat.size;
   const contentType = getMimeType(targetPath);
 
-  if (process.env.NGINX_ACCEL_MEDIA === 'true') {
+  const env = getServerEnv();
+  if (env.NGINX_ACCEL_MEDIA === 'true') {
     const relEncoded = path
       .relative(getMediaRoot(), targetPath)
       .split(path.sep)

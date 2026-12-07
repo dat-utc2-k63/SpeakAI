@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,6 +19,11 @@ import traceback
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+_REPO_ROOT = Path(__file__).resolve().parent
+for _extra_path in (str(_REPO_ROOT), str(_REPO_ROOT / "speaker-diarize")):
+    if _extra_path not in sys.path:
+        sys.path.insert(0, _extra_path)
 
 try:
     import numpy as np
@@ -63,17 +69,23 @@ LOCAL_API_URL = (os.getenv("SPEAKAI_API_URL") or "http://127.0.0.1:8000").strip(
 def _parse_cors_origins() -> tuple[list[str], bool]:
     """Parse comma-separated CORS_ALLOWED_ORIGINS safely for Starlette CORSMiddleware."""
     raw = (os.getenv("CORS_ALLOWED_ORIGINS") or "").strip()
-    if not raw:
-        return [
-            "http://localhost",
-            "http://127.0.0.1",
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-        ], True
     if raw == "*":
         return ["*"], False
-    origins = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
-    return origins or ["http://localhost", "http://127.0.0.1"], True
+    if raw:
+        origins = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+        if origins:
+            return origins, True
+
+    defaults = [
+        "http://localhost",
+        "http://127.0.0.1",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+    public_base = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if public_base and public_base not in defaults:
+        defaults.append(public_base)
+    return defaults, True
 
 
 def _cleanup_stale_audio_temp(max_age_sec: int = 86400) -> None:

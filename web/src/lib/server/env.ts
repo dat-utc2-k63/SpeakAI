@@ -3,6 +3,25 @@ import path from 'node:path';
 
 let cachedFallback: Record<string, string> | null = null;
 
+function resolveRepoRoot(): string {
+  const candidates = [
+    process.cwd(),
+    path.resolve(process.cwd(), '..'),
+    path.resolve(process.cwd(), '..', '..'),
+    path.resolve(process.cwd(), '..', '..', '..'),
+  ];
+  for (const dir of candidates) {
+    if (
+      fs.existsSync(path.join(dir, 'backend_api.py')) ||
+      fs.existsSync(path.join(dir, 'db', 'schema.sql')) ||
+      fs.existsSync(path.join(dir, '.env'))
+    ) {
+      return dir;
+    }
+  }
+  return path.resolve(process.cwd(), '..');
+}
+
 function readRepoEnvFallback(): Record<string, string> {
   if (cachedFallback) return cachedFallback;
   const result: Record<string, string> = {};
@@ -10,6 +29,8 @@ function readRepoEnvFallback(): Record<string, string> {
     path.resolve(process.cwd(), '.env.local'),
     path.resolve(process.cwd(), '.env'),
     path.resolve(process.cwd(), '..', '.env'),
+    path.resolve(process.cwd(), '..', '..', '.env'),
+    path.resolve(process.cwd(), '..', '..', '..', '.env'),
   ];
 
   for (const filePath of candidates) {
@@ -60,6 +81,7 @@ export function getServerEnv(customEnv?: Record<string, string | undefined>): Re
     pick('DATABASE_URL') ||
     `postgresql://${encodeURIComponent(pgUser)}:${encodeURIComponent(pgPass)}@${pgHost}:${pgPort}/${pgDb}`;
 
+  const repoRoot = resolveRepoRoot();
   return {
     ...fallback,
     ...process.env,
@@ -68,7 +90,8 @@ export function getServerEnv(customEnv?: Record<string, string | undefined>): Re
     ADMIN_EMAIL: pick('ADMIN_EMAIL') || 'admin@speakai.local',
     ADMIN_PASSWORD: pick('ADMIN_PASSWORD') || 'Admin@123456',
     ADMIN_NAME: pick('ADMIN_NAME') || 'Quản trị viên Hệ thống',
-    MEDIA_ROOT: pick('MEDIA_ROOT') || path.resolve(process.cwd(), '..', 'uploads', 'media'),
+    MEDIA_ROOT: pick('MEDIA_ROOT') || path.join(repoRoot, 'uploads', 'media'),
+    NGINX_ACCEL_MEDIA: pick('NGINX_ACCEL_MEDIA') || 'false',
     INTERNAL_SPEAKAI_API_URL:
       (pick('INTERNAL_SPEAKAI_API_URL', 'SPEAKAI_API_URL') || 'http://127.0.0.1:8000').replace(/\/+$/, ''),
     SPEAKAI_PUBLIC_API_URL:

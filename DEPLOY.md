@@ -1,44 +1,69 @@
-# Hướng dẫn Deploy SpeakAI-Eval lên Linux GPU Server
+# Hướng Dẫn Triển Khai Bare-Metal Ubuntu 22.04 + CUDA 12.4 (Không Docker)
 
-Tài liệu này mô tả quy trình đóng gói và vận hành SpeakAI-Eval bản Production (Ubuntu + Docker Engine + NVIDIA GPU + Nginx HTTPS + PostgreSQL).
+Hệ thống **SpeakAI-Eval** được cấu hình chạy **trực tiếp trên Ubuntu 22.04 + CUDA 12.4** (không dùng Docker / Docker Compose), phù hợp với các GPU VPS không hỗ trợ nested Docker hoặc systemd.
 
-## 1. Kiến trúc Local vs Production
-* **Chạy Local (Windows/WSL2 HTTP `:80`):** Dùng `docker-compose.yml` + `nginx/nginx.conf` qua `.\start_local.bat` hoặc `.\start_local.ps1`.
-* **Chạy Production Server (Linux HTTPS `:443` + Let's Encrypt):** Dùng compose overlay `docker-compose.prod.yml` + `nginx/nginx.prod.conf.template`.
+## Kiến trúc dịch vụ trên Server
 
-Các điểm tối ưu đã áp dụng:
-1. **Nginx:** Bật `gzip`, `upstream keepalive`, cache dài hạn cho `/_next/static/`, giới hạn tốc độ brute-force ở `/api/auth/login` (`20r/m`), tắt buffering cho upload audio `/gpu/`, header bảo mật (`HSTS`, `X-Frame-Options`, `X-Content-Type-Options`) và **offload streaming audio (`X-Accel-Redirect` + `sendfile`)** trực tiếp từ Nginx qua `/_internal_media/`.
-2. **Docker & Bảo mật:** Container `web` chạy dưới user non-root `nextjs` (`uid 1001`), có `init: true`, `no-new-privileges:true`, xoay vòng log JSON (`20m` x 3 files), khóa port `5432` khỏi public trên bản prod, khóa `CORS_ALLOWED_ORIGINS` ở `backend_api.py`, và bổ sung volume `df_cache` giữ checkpoint `DeepFilterNet3`.
-3. **PostgreSQL:** Bổ sung index cho 4 khóa ngoại còn thiếu (`created_by`, `marked_by`, `assigned_by`) và 3 partial index trong `db/migrations/001_perf_indexes.sql`, cấu hình `statement_timeout` & `PG_POOL_MAX` ở `web/src/lib/server/db.ts`.
+* **Nginx Reverse Proxy** (`0.0.0.0:80` -> VPS public `http://n2.ckey.vn:2658` qua NAT `2658 -> 80`):
+  * `/` -> Next.js Standalone Production (`127.0.0.1:3000`)
+  * `/gpu/` -> FastAPI AI GPU Backend (`127.0.0.1:8000`)
+  * `/_internal_media/` -> Phục vụ trực tiếp audio/media lưu tại `MEDIA_ROOT` (`/var/lib/speakai/media`) qua `X-Accel-Redirect`
+* **PostgreSQL Local** (`127.0.0.1:5432`) với schema tại `db/schema.sql`
+* **AI Pipeline GPU (RTX 3060 12GB VRAM)**: PyTorch CUDA 12.4 + `faster-whisper` (`large-v3-turbo`, FP16 pinned VRAM) + WavLM + ERes2Net
 
-## 2. Chuẩn bị trên Linux Server
-1. Cài đặt Docker Engine, Docker Compose v2 và `nvidia-container-toolkit`.
-2. Đưa mã nguồn + các thư mục model local (`transformer_models/`, `speaker-diarize/pretrained_models/`) lên server.
-3. Tạo `.env` từ mẫu production và điền đầy đủ thông số:
-   ```bash
-   cp .env.prod.example .env
-   chmod 600 .env
-   nano .env
-   ```
-   Bắt buộc đổi: `DOMAIN`, `CERTBOT_EMAIL`, `CORS_ALLOWED_ORIGINS=https://<DOMAIN>`, `POSTGRES_PASSWORD`, `DATABASE_URL`, `JWT_SECRET`, `ADMIN_PASSWORD`.
+## 1. Upload mã nguồn & model lên VPS
 
-## 3. Cấp SSL & Deploy
+Từ máy local Windows, đồng bộ mã nguồn hoặc `git clone` lên `/opt/SpeakAI-Eval` hoặc `/root/SpeakAI-Eval`:
+
 ```bash
+ssh root@n2.ckey.vn -p 2657
+```
+
+Sau đó đảm bảo các thư mục model (nếu không tải tự động từ HuggingFace/ModelScope) đã có trên server:
+* `pretrained_models/faster-whisper-large-v3-turbo/`
+* `transformer_models/`
+* `speaker-diarize/pretrained_models/`
+
+## 2. Chạy Script Cài Đặt Tự Động (Ubuntu 22.04 + CUDA 12.4)
+
+```bash
+cd /path/to/SpeakAI-Eval
 chmod +x scripts/*.sh
-
-# Bước 1: Tạo chứng chỉ SSL Let's Encrypt lần đầu cho DOMAIN
-./scripts/init_ssl.sh
-
-# Bước 2: Build, chạy migration SQL và khởi động toàn bộ stack production
-./scripts/deploy_prod.sh
+bash scripts/setup_ubuntu.sh
 ```
 
-## 4. Sao lưu & Bảo trì
+Script `scripts/setup_ubuntu.sh` tự động thực hiện:
+1. Cài gói hệ thống (`postgresql`, `nginx`, `ffmpeg`, `libsndfile1`, `openjdk-17-jre-headless`, `Node.js 22 LTS`, `python3-venv`).
+2. Tạo `.env` từ `.env.example` (nếu chưa có), cấu hình `COOKIE_SECURE=false` cho HTTP `http://n2.ckey.vn:2658`, tạo `/var/lib/speakai/media` với quyền đọc cho Nginx `www-data`.
+3. Khởi tạo PostgreSQL local (hoạt động ngay cả khi container VPS không có systemd), tạo database `speakai` UTF-8 và chạy `db/schema.sql` + `db/migrations/*.sql`.
+4. Tạo `.venv`, cài PyTorch CUDA 12.4 (`cu124`) nếu chưa có sẵn, cài `requirements.txt`, `en_core_web_sm` và dữ liệu NLTK/LanguageTool.
+5. Build Next.js standalone (`web/.next/standalone/server.js` + static assets).
+6. Cấu hình Nginx tại `/etc/nginx/sites-available/speakai` và kiểm tra `nginx -t`.
+
+## 3. Kiểm tra `.env` & Khởi động hệ thống
+
+Kiểm tra các biến quan trọng trong `.env`:
+* `PUBLIC_BASE_URL=http://n2.ckey.vn:2658`
+* `COOKIE_SECURE=false` *(bắt buộc `false` khi chạy HTTP thuần; chỉ bật `true` nếu đặt HTTPS phía trước)*
+* `CORS_ALLOWED_ORIGINS=http://n2.ckey.vn:2658,http://localhost,http://127.0.0.1`
+* `LLM_API_KEY=...` *(điền API key DeepSeek/OpenAI-compatible)*
+
+Khởi động toàn bộ stack:
+
 ```bash
-# Backup PostgreSQL (.sql.gz) + media volume (.tar.gz) vào thư mục backups/ (tự xóa bản >14 ngày)
-./scripts/backup_db.sh
+bash scripts/start_server.sh
 ```
-Có thể thêm vào `crontab -e` chạy lúc 2h sáng mỗi ngày:
-```cron
-0 2 * * * cd /opt/SpeakAI-Eval && ./scripts/backup_db.sh >> /var/log/speakai-backup.log 2>&1
-```
+
+Truy cập giao diện web tại: **`http://n2.ckey.vn:2658`**
+
+## 4. Vận hành, Xem Log, Dừng & Sao Lưu
+
+* Kiểm tra trạng thái & VRAM GPU: `bash scripts/status_server.sh`
+* Xem log realtime:
+  * AI GPU Backend: `tail -f logs/backend.log`
+  * Next.js Web: `tail -f logs/web.log`
+* Dừng ứng dụng (giữ PostgreSQL/Nginx) hoặc dừng tất cả:
+  * `bash scripts/stop_server.sh`
+  * `bash scripts/stop_server.sh --all`
+* Rebuild & khởi động lại sau khi cập nhật code: `bash scripts/deploy_prod.sh`
+* Sao lưu Database + Media thủ công hoặc qua cron: `bash scripts/backup_db.sh`

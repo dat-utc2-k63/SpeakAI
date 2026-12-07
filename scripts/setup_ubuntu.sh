@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# SpeakAI-Eval — Native Bare-Metal Ubuntu 22.04 + CUDA 12.4 Installer (NO Docker)
+# Tested target: ckeyvn/cuda-12.4.1-runtime-ubuntu22.04 (PostgreSQL + FastAPI GPU + Next.js + Nginx)
+# ==============================================================================
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "[ERROR] Vui lòng chạy script này bằng quyền root (hoặc sudo bash scripts/setup_ubuntu.sh)." >&2
+  exit 1
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+
+echo "============================================================"
+echo "  SpeakAI-Eval — Bare-Metal Ubuntu 22.04 + CUDA 12.4 Setup"
+echo "============================================================"
+
+# ── 1. OS Packages & Node.js 22 LTS ───────────────────────────────────────────
+echo "[1/7] Cài đặt gói hệ thống (PostgreSQL, Nginx, FFmpeg, Java 17, Python3)..."
+apt-get update -y
+apt-get install -y --no-install-recommends \
+  ca-certificates curl gnupg locales tzdata \
+  build-essential pkg-config git unzip \
+  ffmpeg libsndfile1 openjdk-17-jre-headless \
+  python3 python3-pip python3-venv python3-dev \
+  nginx postgresql postgresql-contrib
+
+locale-gen en_US.UTF-8 C.UTF-8 >/dev/null 2>&1 || true
+export LANG=en_US.UTF-8
+export LC_ALL=en_US.UTF-8
+
+NODE_MAJOR=0
+if command -v node >/dev/null 2>&1; then
+  NODE_MAJOR="$(node -v | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
+fi
+if [[ "$NODE_MAJOR" -lt 20 ]]; then
+  echo "  -> Cài đặt Node.js 22 LTS (NodeSource)..."
+  mkdir -p /etc/apt/keyrings
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+    | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
+    > /etc/apt/sources.list.d/nodesource.list
+  apt-get update -y
+  apt-get install -y nodejs
+fi
+echo "  -> Node: $(node -v) | npm: $(npm -v) | Python: $(python3 --version)"
+
+# ── 2. Prepare .env & Persistent Directories ──────────────────────────────────
+echo "[2/7] Chuẩn bị file .env và thư mục media/logs..."
+if [[ ! -f "$ROOT_DIR/.env" ]]; then
+  cp "$ROOT_DIR/.env.example" "$ROOT_DIR/.env"
+  if command -v openssl >/dev/null 2>&1; then
+    RAND_JWT="$(openssl rand -hex 32)"
+    python3 -c '
+from pathlib import Path
+import sys
+p, val = Path(sys.argv[1]), sys.argv[2]
+txt = p.read_text(encoding="utf-8")
+txt = txt.replace("CHANGE_ME_STRONG_RANDOM_JWT_SECRET_AT_LEAST_32_CHARS", val)
+p.write_text(txt, encoding="utf-8")
+' "$ROOT_DIR/.env" "$RAND_JWT"
+  fi
+  echo "  -> Đã tạo $ROOT_DIR/.env từ .env.example (hãy kiểm tra lại LLM_API_KEY & mật khẩu)."
+fi
+
+# shellcheck disable=SC1091
+source "$ROOT_DIR/scripts/load_env.sh"
+load_env_file "$ROOT_DIR/.env"
+
+MEDIA_DIR="${MEDIA_ROOT:-/var/lib/speakai/media}"
+AUDIO_TEMP="${SPEAKAI_AUDIO_TEMP_DIR:-/var/lib/speakai/audio_temp}"
+mkdir -p "$MEDIA_DIR" "$AUDIO_TEMP" "$ROOT_DIR/logs" "$ROOT_DIR/.run" "$ROOT_DIR/backups"
+mkdir -p "$ROOT_DIR/pretrained_models" "$ROOT_DIR/transformer_models" "$ROOT_DIR/speaker-diarize/pretrained_models"
+chmod 755 /var/lib/speakai "$MEDIA_DIR" "$AUDIO_TEMP" 2>/dev/null || chmod -R a+rX "$(dirname "$MEDIA_DIR")" 2>/dev/null || true
+
+# ── 3. Native PostgreSQL Setup (Container-VPS Safe, No Systemd Required) ──────
+echo "[3/7] Khởi động và khởi tạo PostgreSQL..."
+ensure_postgres_running() {
+  local pg_port="${POSTGRES_PORT:-5432}"
+  if pg_isready -h 127.0.0.1 -p "$pg_port" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -z "$(ls -A /etc/postgresql 2>/dev/null || true)" ]] && command -v pg_createcluster >/dev/null 2>&1; then
+    local pg_bin_dir
+    pg_bin_dir="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -n "$pg_bin_dir" ]]; then
+      local pg_ver
+      pg_ver="$(basename "$(dirname "$pg_bin_dir")")"
+      pg_createcluster --locale en_US.UTF-8 "$pg_ver" main --start >/dev/null 2>&1 || true
+    fi
+  fi
+  service postgresql start >/dev/null 2>&1 || true
+  if ! pg_isready -h 127.0.0.1 -p "$pg_port" >/dev/null 2>&1; then
+    if command -v pg_ctlcluster >/dev/null 2>&1; then
+      for ver_dir in /etc/postgresql/*; do
+        [[ -d "$ver_dir" ]] || continue
+        local ver
+        ver="$(basename "$ver_dir")"
+        pg_ctlcluster "$ver" main start >/dev/null 2>&1 || true
+      done
+    fi
+  fi
+  for _ in $(seq 1 20); do
+    if pg_isready -h 127.0.0.1 -p "$pg_port" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "[ERROR] Không thể khởi động PostgreSQL local trên port ${pg_port}." >&2
+  exit 1
+}
+
+ensure_postgres_running
+
+PG_USER="${POSTGRES_USER:-speakai}"
+PG_PASS="${POSTGRES_PASSWORD:-speakai_pg_2026}"
+PG_DB="${POSTGRES_DB:-speakai}"
+PG_HOST="${POSTGRES_HOST:-127.0.0.1}"
+PG_PORT="${POSTGRES_PORT:-5432}"
+
+ROLE_EXISTS="$( (cd /tmp && runuser -u postgres -- psql -tA -v "pg_user=$PG_USER" <<'SQL'
+SELECT 1 FROM pg_roles WHERE rolname = :'pg_user';
+SQL
+) | tr -d '[:space:]' || true )"
+if [[ "$ROLE_EXISTS" != "1" ]]; then
+  (cd /tmp && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -v "pg_user=$PG_USER" -v "pg_pass=$PG_PASS" <<'SQL'
+CREATE ROLE :"pg_user" WITH LOGIN PASSWORD :'pg_pass';
+SQL
+)
+else
+  (cd /tmp && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -v "pg_user=$PG_USER" -v "pg_pass=$PG_PASS" <<'SQL'
+ALTER ROLE :"pg_user" WITH LOGIN PASSWORD :'pg_pass';
+SQL
+)
+fi
+
+DB_EXISTS="$( (cd /tmp && runuser -u postgres -- psql -tA -v "pg_db=$PG_DB" <<'SQL'
+SELECT 1 FROM pg_database WHERE datname = :'pg_db';
+SQL
+) | tr -d '[:space:]' || true )"
+if [[ "$DB_EXISTS" != "1" ]]; then
+  (cd /tmp && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -v "pg_user=$PG_USER" -v "pg_db=$PG_DB" <<'SQL'
+CREATE DATABASE :"pg_db" WITH OWNER :"pg_user" ENCODING 'UTF8' TEMPLATE template0;
+SQL
+)
+fi
+
+(cd /tmp && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d "$PG_DB" -v "pg_user=$PG_USER" <<'SQL'
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+GRANT ALL PRIVILEGES ON SCHEMA public TO :"pg_user";
+ALTER SCHEMA public OWNER TO :"pg_user";
+SQL
+)
+
+echo "  -> Áp dụng db/schema.sql & migrations..."
+PGPASSWORD="$PG_PASS" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" \
+  -v ON_ERROR_STOP=1 -f "$ROOT_DIR/db/schema.sql" >/dev/null
+
+if [[ -d "$ROOT_DIR/db/migrations" ]]; then
+  for mig in "$ROOT_DIR"/db/migrations/*.sql; do
+    [[ -f "$mig" ]] || continue
+    echo "  -> Migration: $(basename "$mig")"
+    PGPASSWORD="$PG_PASS" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" \
+      -v ON_ERROR_STOP=1 -f "$mig" >/dev/null
+  done
+fi
+
+# ── 4. Python Virtual Environment + CUDA 12.4 PyTorch + AI Dependencies ───────
+echo "[4/7] Thiết lập Python .venv & gói AI (CUDA 12.4)..."
+VENV_DIR="$ROOT_DIR/.venv"
+SYS_HAS_CUDA_TORCH=0
+if python3 -c "import torch; assert torch.__version__" >/dev/null 2>&1; then
+  if python3 -c "import torch; exit(0 if torch.cuda.is_available() or (torch.version.cuda or '').startswith('12') else 1)" >/dev/null 2>&1; then
+    SYS_HAS_CUDA_TORCH=1
+  fi
+fi
+
+if [[ ! -d "$VENV_DIR" ]]; then
+  if [[ "$SYS_HAS_CUDA_TORCH" -eq 1 ]]; then
+    echo "  -> Phát hiện PyTorch CUDA trên hệ thống -> tạo .venv kế thừa --system-site-packages"
+    python3 -m venv --system-site-packages "$VENV_DIR"
+  else
+    python3 -m venv "$VENV_DIR"
+  fi
+fi
+
+VENV_PY="$VENV_DIR/bin/python"
+VENV_PIP="$VENV_DIR/bin/pip"
+"$VENV_PY" -m pip install --upgrade pip wheel setuptools --retries 5 --timeout 120
+
+if ! "$VENV_PY" -c "import torch, torchaudio; assert (torch.version.cuda or '').startswith('12')" >/dev/null 2>&1; then
+  echo "  -> Cài đặt PyTorch + Torchaudio (CUDA 12.4 wheels)..."
+  "$VENV_PIP" install torch torchaudio \
+    --index-url https://download.pytorch.org/whl/cu124 \
+    --retries 5 --timeout 120
+fi
+
+echo "  -> Cài đặt requirements.txt (tách riêng deepfilternet để tránh lỗi thiếu Rust)..."
+TMP_REQ="$(mktemp)"
+grep -vE '^(torch|torchaudio|deepfilternet)([><=~!]|$)' "$ROOT_DIR/requirements.txt" > "$TMP_REQ"
+"$VENV_PIP" install -r "$TMP_REQ" --retries 5 --timeout 120
+rm -f "$TMP_REQ"
+
+"$VENV_PIP" install "deepfilternet>=0.5.6" --retries 3 --timeout 60 \
+  || echo "[WARN] Bỏ qua deepfilternet (không có compiler Rust/wheel) — pipeline tự dùng noisereduce."
+
+echo "  -> Tải tài nguyên spaCy & NLTK..."
+"$VENV_PY" -m spacy download en_core_web_sm
+"$VENV_PY" -c "import nltk; [nltk.download(p, quiet=True) for p in ('punkt','punkt_tab','averaged_perceptron_tagger_eng','cmudict','stopwords')]"
+"$VENV_PY" -c "import language_tool_python; lt = language_tool_python.LanguageTool('en-US'); lt.close()" \
+  || echo "[WARN] Warm cache LanguageTool thất bại lúc setup, sẽ tự tải ở lần chạy đầu tiên."
+
+# ── 5. Build Next.js Standalone Web Frontend ──────────────────────────────────
+echo "[5/7] Build Next.js production standalone..."
+pushd "$ROOT_DIR/web" >/dev/null
+export NEXT_TELEMETRY_DISABLED=1
+npm ci
+npm run build
+rm -rf .next/standalone/.next/static
+mkdir -p .next/standalone/.next
+cp -R .next/static .next/standalone/.next/static
+if [[ -d public ]]; then
+  rm -rf .next/standalone/public
+  cp -R public .next/standalone/public
+fi
+popd >/dev/null
+
+# ── 6. Configure Native Nginx Reverse Proxy (:80 -> Web :3000 & GPU :8000) ────
+echo "[6/7] Cấu hình Nginx reverse proxy native (:80)..."
+WEB_PORT_VAL="${WEB_PORT:-3000}"
+GPU_PORT_VAL="${SPEAKAI_PORT:-8000}"
+MEDIA_CLEAN="${MEDIA_DIR%/}"
+
+python3 - "$ROOT_DIR/nginx/nginx.conf" /etc/nginx/sites-available/speakai \
+  "$WEB_PORT_VAL" "$GPU_PORT_VAL" "$MEDIA_CLEAN" <<'PY'
+from pathlib import Path
+import sys
+
+tpl, out, web_port, gpu_port, media_root = sys.argv[1:6]
+txt = Path(tpl).read_text(encoding="utf-8")
+txt = (
+    txt.replace("127.0.0.1:3000;", f"127.0.0.1:{web_port};")
+    .replace("127.0.0.1:8000;", f"127.0.0.1:{gpu_port};")
+    .replace("/var/lib/speakai/media/", f"{media_root}/")
+)
+Path(out).write_text(txt, encoding="utf-8")
+PY
+
+ln -sf /etc/nginx/sites-available/speakai /etc/nginx/sites-enabled/speakai
+rm -f /etc/nginx/sites-enabled/default
+nginx -t
+
+# ── 7. Make Scripts Executable & Finish ───────────────────────────────────────
+echo "[7/7] Hoàn tất thiết lập quyền chạy script..."
+chmod +x "$ROOT_DIR"/scripts/*.sh
+
+echo ""
+echo "============================================================"
+echo "  [OK] Cài đặt hoàn tất cho Ubuntu 22.04 + CUDA 12.4!"
+echo "  Bước tiếp theo:"
+echo "    1) Kiểm tra .env (đặc biệt LLM_API_KEY & thư mục model weights)"
+echo "    2) Khởi động stack: bash scripts/start_server.sh"
+echo "    3) Truy cập UI    : ${PUBLIC_BASE_URL:-http://n2.ckey.vn:2658}"
+echo "============================================================"
