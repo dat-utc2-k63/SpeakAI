@@ -178,7 +178,6 @@ export default function DashboardPage() {
               currentUser={profile}
               activeTab={activeTab}
               gpuUrl={gpuUrl}
-              onGpuUrlChange={(nextUrl) => setGpuUrl(nextUrl)}
               onNavigate={handleNavigate}
               onPendingCountChange={setPendingTeacherCount}
             />
