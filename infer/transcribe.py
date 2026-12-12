@@ -6,6 +6,7 @@ import ctypes
 import gc
 import glob
 import inspect
+import math
 import os
 import re
 import site
@@ -628,6 +629,14 @@ class WhisperTranscriber:
         prompt: Optional[str] = None,
     ) -> Tuple[str, str]:
         self.ensure_loaded()
+        orig_duration_sec = float(wav_np.shape[0]) / float(WHISPER_SR) if wav_np.ndim == 1 else 0.0
+        if wav_np.ndim == 1 and 0 < wav_np.shape[0] < int(28.0 * WHISPER_SR):
+            pad_left = int(0.20 * WHISPER_SR)
+            pad_right = int(0.12 * WHISPER_SR)
+            wav_np = np.ascontiguousarray(
+                np.pad(wav_np, (pad_left, pad_right), mode="constant"),
+                dtype=np.float32,
+            )
         model_max_len = int(getattr(self.model, "max_length", 448) or 448)
         clean_prompt = (prompt or "").strip()
         prompt_tokens = 8  # SOT + language + transcribe + notimestamps/timestamp tokens
@@ -645,13 +654,18 @@ class WhisperTranscriber:
                 prompt_tokens += 1 + len(clean_prompt.split()) * 2
 
         remaining = max(16, model_max_len - prompt_tokens - 4)
-        eff_max_new = min(self.max_new_tokens, remaining) if self.max_new_tokens > 0 else None
+        duration_token_cap = max(24, int(math.ceil(orig_duration_sec * 10.0)) + 12)
+        if self.max_new_tokens > 0:
+            eff_max_new = min(self.max_new_tokens, remaining, duration_token_cap)
+        else:
+            eff_max_new = min(remaining, duration_token_cap)
 
         trans_kw: Dict[str, Any] = {
             "language": language or "en",
             "task": "transcribe",
             "beam_size": self.beam_size,
             "patience": self.patience,
+            "temperature": (0.0, 0.2),
             "no_repeat_ngram_size": 3,
             "vad_filter": False,
             "condition_on_previous_text": False,
@@ -662,18 +676,22 @@ class WhisperTranscriber:
         if getattr(self, "_transcribe_params", None):
             trans_kw = {k: v for k, v in trans_kw.items() if k in self._transcribe_params}
 
-        def _collect_text(segs: Any) -> str:
+        def _collect_text(segs: Any) -> Tuple[str, float]:
             parts: List[str] = []
+            lps: List[float] = []
             for seg in segs:
                 stxt = (seg.text or "").strip()
                 if not stxt:
                     continue
-                if getattr(seg, "no_speech_prob", 0.0) >= 0.85 and getattr(seg, "avg_logprob", 0.0) <= -1.0:
+                alp = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+                if getattr(seg, "no_speech_prob", 0.0) >= 0.85 and alp <= -1.0:
                     continue
                 parts.append(stxt)
-            return " ".join(parts)
+                lps.append(alp)
+            mean_lp = (sum(lps) / float(len(lps))) if lps else -9.0
+            return " ".join(parts), mean_lp
 
-        def _exec_transcribe(kw: Dict[str, Any]) -> Tuple[str, Any]:
+        def _exec_transcribe(kw: Dict[str, Any]) -> Tuple[str, float, Any]:
             eff_kw = (
                 {k: v for k, v in kw.items() if k in self._transcribe_params}
                 if getattr(self, "_transcribe_params", None)
@@ -681,7 +699,8 @@ class WhisperTranscriber:
             )
             try:
                 segs, inf = self.model.transcribe(wav_np, **eff_kw)
-                return _collect_text(segs), inf
+                txt, mlp = _collect_text(segs)
+                return txt, mlp, inf
             except RuntimeError as exc:
                 if self.device.type == "cuda" and _is_cuda_cudnn_error(exc):
                     if sys.platform.startswith("linux") and not self._retried_linux_preload:
@@ -689,7 +708,8 @@ class WhisperTranscriber:
                         _preload_linux_cuda_libs(force=True)
                         try:
                             segs, inf = self.model.transcribe(wav_np, **eff_kw)
-                            return _collect_text(segs), inf
+                            txt, mlp = _collect_text(segs)
+                            return txt, mlp, inf
                         except RuntimeError as exc2:
                             self._fallback_to_cpu(f"{type(exc2).__name__}: {exc2}")
                     else:
@@ -700,30 +720,45 @@ class WhisperTranscriber:
                         else kw
                     )
                     segs, inf = self.model.transcribe(wav_np, **cpu_eff_kw)
-                    return _collect_text(segs), inf
+                    txt, mlp = _collect_text(segs)
+                    return txt, mlp, inf
                 raise
 
-        raw_text, info = _exec_transcribe(trans_kw)
+        raw_text, raw_lp, info = _exec_transcribe(trans_kw)
         used_lang = getattr(info, "language", None) or language or "en"
 
-        # Guard against prompt-echo hallucination using contiguous 3-gram overlap or boilerplate leaks
-        # (avoids false positives on valid spelling turns like S-O-P-H-I-A against A-Z prompts).
+        # Guard against prompt-echo hallucination, low-confidence prompt hallucinations, or runaway word-rate loops
         if clean_prompt:
             raw_tokens = re.findall(r"[a-z0-9']+", raw_text.lower())
             prompt_tokens_list = re.findall(r"[a-z0-9']+", clean_prompt.lower())
             cleaned_preview = clean_whisper_hallucinations(raw_text)
             raw_trigrams = {tuple(raw_tokens[k : k + 3]) for k in range(max(0, len(raw_tokens) - 2))}
             prompt_trigrams = {tuple(prompt_tokens_list[k : k + 3]) for k in range(max(0, len(prompt_tokens_list) - 2))}
-            has_phrase_echo = bool(raw_trigrams and (raw_trigrams & prompt_trigrams))
+            overlap_ratio = (
+                sum(1 for tok in raw_tokens if tok in set(prompt_tokens_list)) / float(max(1, len(raw_tokens)))
+            )
+            has_phrase_echo = bool(
+                raw_trigrams and (raw_trigrams & prompt_trigrams) and overlap_ratio >= 0.65
+            )
             looks_like_prompt_echo = (
                 (not cleaned_preview)
                 or has_phrase_echo
                 or ("student answer" in raw_text.lower())
             )
-            if looks_like_prompt_echo:
+            max_plausible_words = max(10, int(math.ceil(orig_duration_sec * 6.5)))
+            too_many_words = len(raw_tokens) > max_plausible_words
+            low_conf_prompt = raw_lp < -0.82
+            if looks_like_prompt_echo or too_many_words or low_conf_prompt:
                 trans_kw.pop("initial_prompt", None)
-                retry_text, info_retry = _exec_transcribe(trans_kw)
-                if clean_whisper_hallucinations(retry_text):
+                retry_text, retry_lp, info_retry = _exec_transcribe(trans_kw)
+                retry_clean = clean_whisper_hallucinations(retry_text)
+                if looks_like_prompt_echo:
+                    if retry_clean:
+                        raw_text = retry_text
+                        used_lang = getattr(info_retry, "language", None) or used_lang
+                elif not retry_clean and low_conf_prompt:
+                    raw_text = ""
+                elif (retry_lp > raw_lp + 0.08) or (too_many_words and len(retry_text.split()) < len(raw_tokens)):
                     raw_text = retry_text
                     used_lang = getattr(info_retry, "language", None) or used_lang
 

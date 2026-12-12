@@ -47,12 +47,102 @@ def _is_pure_backchannel(text: str) -> bool:
     return cleaned in _BACKCHANNEL_TOKENS
 
 
+_QUESTION_LEAD_RE = re.compile(
+    r"\b(?:what(?:'s|\s+is|\s+are)?|who(?:'s|\s+is|\s+are)?|how(?:\s+many|\s+old|\s+much|\s+about)?|"
+    r"why|where|when|which|do\s+you|are\s+you|can\s+you|would\s+you|tell\s+me|describe)\b",
+    re.IGNORECASE,
+)
+_LEADING_FILLER_RE = re.compile(
+    r"^(?:(?:and|so|okay|ok|alright|all\s+right|well|um|uh|mm+|hmm+|uh-huh|you\s+know|by\s+the\s+way|i\s+mean)\b[,.\s]*)+",
+    re.IGNORECASE,
+)
+
+
 def build_context_prompt_for_turn(teacher_text: Optional[str]) -> Optional[str]:
-    """Provide strictly unbiased structural Whisper prompt only for letter-by-letter spelling turns."""
+    """Provide concise, unbiased question/spelling context as Whisper initial_prompt."""
     if not teacher_text:
         return None
-    if re.search(r"\bspell(?:ing)?\b", teacher_text.lower()):
+    raw = " ".join(teacher_text.strip().split())
+    if not raw or _is_pure_backchannel(raw):
+        return None
+    lower = raw.lower()
+    if re.search(r"\bspell(?:ing)?\b", lower):
         return "A-B-C-D-E-F-G-H-I-J-K-L-M-N-O-P-Q-R-S-T-U-V-W-X-Y-Z."
+    if re.search(r"\bwhat(?:'s|\s+is)\s+your\s+name\b", lower):
+        return None
+
+    had_qmark = "?" in raw
+    clauses = [c.strip() for c in re.split(r"[.!?]+", raw) if c.strip()]
+    if not clauses:
+        return None
+
+    chosen: Optional[str] = None
+    for clause in reversed(clauses):
+        raw_matches = list(_QUESTION_LEAD_RE.finditer(clause))
+        # Filter out auxiliary "do you / are you / can you / would you" when it's part of an immediately preceding WH-question
+        matches = []
+        for idx_m, m in enumerate(raw_matches):
+            if idx_m > 0 and re.match(r"^(?:do|are|can|would)\s+you\b", m.group(0), re.I):
+                prev_gap_words = clause[raw_matches[idx_m - 1].start():m.start()].split()
+                if len(prev_gap_words) <= 5:
+                    continue
+            matches.append(m)
+        if matches:
+            cand = clause[matches[-1].start():].strip()
+            # Re-expand slightly earlier if the interrogative sits inside a tight phrase like "how about the X, what is ..."
+            if len(matches) >= 2 and re.match(r"^(?:what|which)\b", cand, re.I) and clause[matches[-2].start():matches[-1].start()].lower().startswith(("how about", "and how about")):
+                prev_sub = clause[matches[-2].start():].strip()
+                if len(prev_sub.split()) <= 14:
+                    cand = prev_sub
+            cand = _LEADING_FILLER_RE.sub("", cand).strip(" ,.")
+            if len(cand.split()) >= 3:
+                chosen = cand
+                break
+
+    if chosen is None and had_qmark:
+        cand = _LEADING_FILLER_RE.sub("", clauses[-1]).strip(" ,.")
+        if len(cand.split()) >= 3:
+            chosen = cand
+
+    if not chosen:
+        return None
+
+    words = chosen.split()
+    if len(words) > 16:
+        # Narrow from the last interrogative cue, or keep trailing 14 words
+        last_m = list(_QUESTION_LEAD_RE.finditer(chosen))
+        if last_m:
+            tail = chosen[last_m[-1].start():].strip()
+            if len(tail.split()) >= 3:
+                words = tail.split()
+        if len(words) > 16:
+            words = words[-14:]
+
+    if len(words) < 3:
+        return None
+
+    res = " ".join(words).rstrip("?.!") + "?"
+    return res[0].upper() + res[1:]
+
+
+def _resolve_preceding_question_prompt(
+    teacher_sentences: Optional[List[Dict[str, Any]]],
+    target_start_sec: float,
+    max_lookback_sec: float = 10.0,
+) -> Optional[str]:
+    """Find the most recent non-backchannel teacher question preceding target_start_sec."""
+    if not teacher_sentences:
+        return None
+    prec = [
+        t for t in teacher_sentences
+        if float(t.get("start_sec", 0.0)) < target_start_sec
+        and float(t.get("end_sec", 0.0)) <= target_start_sec + 1.5
+        and float(t.get("end_sec", 0.0)) >= target_start_sec - max_lookback_sec
+    ]
+    for t in reversed(prec):
+        prompt = build_context_prompt_for_turn(t.get("transcript", ""))
+        if prompt:
+            return prompt
     return None
 
 
@@ -915,13 +1005,9 @@ class SpeakingPipeline:
         for seg in segments:
             s_prompt = None
             if teacher_sentences and is_student:
-                s_start = seg.get("start_sec", 0.0)
-                prec = [
-                    t for t in teacher_sentences
-                    if t.get("start_sec", 0) < s_start and t.get("end_sec", 0) <= s_start + 1.5
-                ]
-                if prec:
-                    s_prompt = build_context_prompt_for_turn(prec[-1].get("transcript", ""))
+                s_prompt = _resolve_preceding_question_prompt(
+                    teacher_sentences, float(seg.get("start_sec", 0.0))
+                )
 
             try:
                 meta = transcribe_audio_with_meta(seg["path"], asr_config=self._asr_cfg, prompt=s_prompt)
@@ -1026,6 +1112,17 @@ class SpeakingPipeline:
                         return True
                 return False
 
+            def _has_intervening_non_backchannel_teacher(start_t: float, end_t: float) -> bool:
+                if not teacher_sentences:
+                    return False
+                for t in teacher_sentences:
+                    t_s = float(t.get("start_sec", 0.0))
+                    t_e = float(t.get("end_sec", 0.0))
+                    overlap = min(end_t, t_e) - max(start_t, t_s)
+                    if overlap > 0.1 and not _is_pure_backchannel(t.get("transcript", "")):
+                        return True
+                return False
+
             p_cfg = PreprocessConfig.from_dict(self.config.get("audio_preprocess"))
             p_cfg.denoise = False
             sr = p_cfg.sample_rate
@@ -1041,6 +1138,7 @@ class SpeakingPipeline:
                     curr_txt = (curr.get("transcript") or "").strip()
                     nxt_txt = (nxt.get("transcript") or "").strip()
                     other_spoke_full_turn = _has_intervening_teacher(curr["end_sec"], nxt["start_sec"], max_cue=0.12)
+                    intervening_non_bc = _has_intervening_non_backchannel_teacher(curr["end_sec"], nxt["start_sec"])
 
                     if curr_txt.rstrip().endswith("?"):
                         break
@@ -1056,6 +1154,12 @@ class SpeakingPipeline:
                     acoustic_merge = (
                         (0 <= gap <= 2.5)
                         and not other_spoke_full_turn
+                        and not (
+                            intervening_non_bc
+                            and len(nxt_txt.split()) >= 4
+                            and not _is_incomplete_turn(curr_txt)
+                            and not _is_dependent_fragment(nxt_txt)
+                        )
                         and not (both_independent_clauses and gap > 0.6)
                     )
 
@@ -1085,14 +1189,7 @@ class SpeakingPipeline:
                         stitched = torch.cat([c_wav, silence, n_wav], dim=1)
                         save_audio_file(comb_path, stitched, sr)
 
-                        merge_context = None
-                        if teacher_sentences:
-                            prec_m = [
-                                t for t in teacher_sentences
-                                if t.get("start_sec", 0) < s_time and t.get("end_sec", 0) <= s_time + 1.5
-                            ]
-                            if prec_m:
-                                merge_context = build_context_prompt_for_turn(prec_m[-1].get("transcript", ""))
+                        merge_context = _resolve_preceding_question_prompt(teacher_sentences, float(s_time))
 
                         meta = transcribe_audio_with_meta(comb_path, asr_config=self._asr_cfg, prompt=merge_context)
                         m_clean = meta.get("text", "").strip()
