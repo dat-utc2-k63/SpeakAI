@@ -21,6 +21,19 @@ from paths import PRONUNCIATION_CONFIG
 load_project_env()
 
 
+def _resolve_gpu_dtype(config: Dict[str, Any], explicit_dtype: Optional[str] = None) -> torch.dtype:
+    """Resolve target GPU dtype (defaults to float16 on CUDA for 2x VRAM savings & tensor core speed)."""
+    if not torch.cuda.is_available():
+        return torch.float32
+    inf = config.get("inference") or {}
+    raw = str(explicit_dtype or inf.get("torch_dtype") or "float16").strip().lower()
+    if raw in ("float32", "fp32", "full"):
+        return torch.float32
+    if raw in ("bfloat16", "bf16"):
+        return torch.bfloat16
+    return torch.float16
+
+
 def _words_to_phones_and_ranges(cmudict: CMUDict, text: str):
     groups = cmudict.words_to_phoneme_groups(text)
     tokens, words, ranges = [], [], []
@@ -61,59 +74,48 @@ class Predictor:
         config_path: str | Path | None = None,
         checkpoint: Optional[str] = None,
         device: Optional[str] = None,
-        load_progress: Optional[Any] = None,
-        model_step: str = "pronunciation",
-        ckpt_step: str = "pronunciation_ckpt",
         wavlm_name: str = "microsoft/wavlm-large",
+        torch_dtype: Optional[str] = None,
     ):
         config_path = Path(config_path or PRONUNCIATION_CONFIG)
         with open(config_path, encoding="utf-8") as f:
             self.config = yaml.safe_load(f)
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self._cuda_dtype = _resolve_gpu_dtype(self.config, torch_dtype)
+        self._park_dtype = self._cuda_dtype if torch.cuda.is_available() else torch.float32
+        self.dtype = self._cuda_dtype if self.device.type == "cuda" else self._park_dtype
         self.preprocess = PreprocessConfig.from_dict(self.config.get("audio_preprocess"))
-        if load_progress is not None:
-            load_progress.start(model_step, wavlm_name)
-        try:
-            ckpt_candidate = checkpoint
-            if ckpt_candidate is None:
-                try:
-                    ckpt_candidate = resolve_checkpoint(self.config, model="pronunciation")
-                except Exception:
-                    ckpt_candidate = None
-
-            if ckpt_candidate and os.path.isfile(ckpt_candidate):
-                from models.checkpoint_utils import load_state_dict as _load_sd
-                sd_sample = _load_sd(ckpt_candidate, "cpu")
-                lora_info = _detect_lora_cfg_from_sd(sd_sample)
-                if lora_info["use_lora"]:
-                    if "wavlm" not in self.config:
-                        self.config["wavlm"] = {}
-                    self.config["wavlm"]["use_lora"] = True
-                    self.config["wavlm"]["lora_r"] = lora_info["lora_r"]
-                    self.config["wavlm"].setdefault("lora_alpha", lora_info["lora_alpha"])
-                    self.config["wavlm"]["lora_target_modules"] = lora_info["lora_target_modules"]
-
-            self.model = PronunciationAssessmentModel(self.config).to(self.device)
-            if load_progress is not None:
-                load_progress.finish(model_step)
-                load_progress.start(ckpt_step, "pronunciation.pt")
+        ckpt_candidate = checkpoint
+        if ckpt_candidate is None:
             try:
-                self._ckpt_path = load_model_weights(
-                    self.model, self.config, model_kind="pronunciation", explicit=checkpoint, device=self.device
-                )
-            except FileNotFoundError as e:
-                print(f"Warning: {e}")
-                self._ckpt_path = None
-            except Exception as exc:
-                if load_progress is not None:
-                    load_progress.fail(ckpt_step, str(exc))
-                raise
-            if load_progress is not None:
-                load_progress.finish(ckpt_step, str(self._ckpt_path or "không có checkpoint"))
-        except Exception as exc:
-            if load_progress is not None:
-                load_progress.fail(model_step, str(exc))
-            raise
+                ckpt_candidate = resolve_checkpoint(self.config, model="pronunciation")
+            except Exception:
+                ckpt_candidate = None
+
+        if ckpt_candidate and os.path.isfile(ckpt_candidate):
+            from models.checkpoint_utils import load_state_dict as _load_sd
+            sd_sample = _load_sd(ckpt_candidate, "cpu")
+            lora_info = _detect_lora_cfg_from_sd(sd_sample)
+            if lora_info["use_lora"]:
+                if "wavlm" not in self.config:
+                    self.config["wavlm"] = {}
+                self.config["wavlm"]["use_lora"] = True
+                self.config["wavlm"]["lora_r"] = lora_info["lora_r"]
+                self.config["wavlm"].setdefault("lora_alpha", lora_info["lora_alpha"])
+                self.config["wavlm"]["lora_target_modules"] = lora_info["lora_target_modules"]
+
+        # Load weights on CPU first, cast to float16 BEFORE moving to GPU to eliminate FP32 VRAM spike
+        self.model = PronunciationAssessmentModel(self.config)
+        try:
+            self._ckpt_path = load_model_weights(
+                self.model, self.config, model_kind="pronunciation", explicit=checkpoint, device="cpu"
+            )
+        except FileNotFoundError as e:
+            print(f"Warning: {e}")
+            self._ckpt_path = None
+        target_dtype = self._cuda_dtype if self.device.type == "cuda" else self._park_dtype
+        self.model.to(device=self.device, dtype=target_dtype)
+        self.dtype = target_dtype
         self.model.eval()
         self.sr = self.preprocess.sample_rate
         inf = self.config.get("inference") or {}
@@ -130,6 +132,18 @@ class Predictor:
             weights=scorer_cfg.get("weights"),
             phoneme_low_threshold=scorer_cfg.get("phoneme_low_threshold", 1.2),
         )
+
+    def to(self, device: str | torch.device) -> "Predictor":
+        """Move model safely between GPU (float16) and CPU RAM (keeping compact weights)."""
+        target = torch.device(device)
+        if target.type == "cuda" and not torch.cuda.is_available():
+            target = torch.device("cpu")
+        target_dtype = self._cuda_dtype if target.type == "cuda" else self._park_dtype
+        if self.device != target or self.dtype != target_dtype:
+            self.model.to(device=target, dtype=target_dtype)
+            self.device = target
+            self.dtype = target_dtype
+        return self
 
     def _phones_from_text(self, text: str):
         return _words_to_phones_and_ranges(self.cmudict, text)
@@ -156,8 +170,14 @@ class Predictor:
             raise ValueError(
                 f"Không tra được phoneme cho transcript (CMUdict): {transcript!r}"
             )
+        # PyTorch CPU kernels do not support float16 LayerNorm/Conv1d; auto-promote if executed on CPU
+        compute_dtype = self._cuda_dtype if self.device.type == "cuda" else torch.float32
+        if next(self.model.parameters()).dtype != compute_dtype:
+            self.model.to(dtype=compute_dtype)
+            self.dtype = compute_dtype
+
         out = self.model(
-            wav.unsqueeze(0).to(self.device),
+            wav.unsqueeze(0).to(device=self.device, dtype=compute_dtype),
             torch.tensor([wav.shape[0]], device=self.device),
             [tokens],
             [ranges],
@@ -189,9 +209,6 @@ class Predictor:
             "feedback": None,
             "feedback_source": None,
         }
-        if feedback:
-            # Feedback is handled in the Colab notebook directly
-            pass
         return result
 
 
@@ -203,73 +220,74 @@ class L2MDDPredictor:
         config_path: str | Path | None = None,
         checkpoint: Optional[str] = None,
         device: Optional[str] = None,
-        load_progress: Optional[Any] = None,
-        model_step: str = "l2_mdd",
-        ckpt_step: str = "l2_mdd_ckpt",
+        torch_dtype: Optional[str] = None,
     ):
         config_path = Path(config_path or PRONUNCIATION_CONFIG)
         with open(config_path, encoding="utf-8") as f:
             self.config = yaml.safe_load(f)
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self._cuda_dtype = _resolve_gpu_dtype(self.config, torch_dtype)
+        self._park_dtype = self._cuda_dtype if torch.cuda.is_available() else torch.float32
+        self.dtype = self._cuda_dtype if self.device.type == "cuda" else self._park_dtype
         self.preprocess = PreprocessConfig.from_dict(self.config.get("audio_preprocess"))
 
-        if load_progress is not None:
-            load_progress.start(model_step, "L2-MDD Model")
+        wavlm_cfg = self.config.get("wavlm", {})
+        wavlm_name = wavlm_cfg.get("model_name", "microsoft/wavlm-large")
+        if wavlm_name and not os.path.exists(wavlm_name):
+            wavlm_name = "microsoft/wavlm-large"
+
+        from models.l2_mdd_model import L2MDDModel
+        from models.checkpoint_utils import load_state_dict as _load_sd
+
+        ckpt_path = None
+        sd = None
+        lora_info = {"use_lora": False, "lora_r": 8, "lora_alpha": 16, "lora_target_modules": ["q_proj", "v_proj"]}
         try:
-            # Load WavLM model name with graceful fallback if path doesn't exist
-            wavlm_cfg = self.config.get("wavlm", {})
-            wavlm_name = wavlm_cfg.get("model_name", "microsoft/wavlm-large")
-            if wavlm_name and not os.path.exists(wavlm_name):
-                wavlm_name = "microsoft/wavlm-large"
+            ckpt_path = resolve_checkpoint(self.config, model="l2_mdd", explicit=checkpoint)
+            if ckpt_path and os.path.isfile(ckpt_path):
+                sd = _load_sd(ckpt_path, "cpu")
+                lora_info = _detect_lora_cfg_from_sd(sd)
+        except FileNotFoundError as e:
+            print(f"Warning (L2-MDD): {e}")
 
-            from models.l2_mdd_model import L2MDDModel
-            from models.checkpoint_utils import load_state_dict as _load_sd
+        use_canon_cond = (sd is None) or any("canon_emb." in k for k in sd.keys())
+        self.model = L2MDDModel(
+            wavlm_name=wavlm_name,
+            ff_dim=2048,
+            use_lora=lora_info["use_lora"],
+            lora_r=lora_info["lora_r"],
+            lora_alpha=lora_info["lora_alpha"],
+            lora_target_modules=lora_info["lora_target_modules"],
+            use_canon_conditioning=use_canon_cond,
+        )
 
-            ckpt_path = None
-            sd = None
-            lora_info = {"use_lora": False, "lora_r": 8, "lora_alpha": 16, "lora_target_modules": ["q_proj", "v_proj"]}
-            try:
-                ckpt_path = resolve_checkpoint(self.config, model="l2_mdd", explicit=checkpoint)
-                if ckpt_path and os.path.isfile(ckpt_path):
-                    sd = _load_sd(ckpt_path, self.device)
-                    lora_info = _detect_lora_cfg_from_sd(sd)
-            except FileNotFoundError as e:
-                print(f"Warning (L2-MDD): {e}")
+        if sd is not None:
+            self.model.load_state_dict(sd, strict=False)
+            self._ckpt_path = ckpt_path
+        else:
+            self._ckpt_path = None
 
-            use_canon_cond = (sd is None) or any("canon_emb." in k for k in sd.keys())
-            self.model = L2MDDModel(
-                wavlm_name=wavlm_name,
-                ff_dim=2048,
-                use_lora=lora_info["use_lora"],
-                lora_r=lora_info["lora_r"],
-                lora_alpha=lora_info["lora_alpha"],
-                lora_target_modules=lora_info["lora_target_modules"],
-                use_canon_conditioning=use_canon_cond,
-            ).to(self.device)
-
-            if load_progress is not None:
-                load_progress.finish(model_step)
-                load_progress.start(ckpt_step, "l2_mdd_best.pt")
-
-            if sd is not None:
-                self.model.load_state_dict(sd, strict=False)
-                self._ckpt_path = ckpt_path
-            else:
-                self._ckpt_path = None
-
-            if load_progress is not None:
-                load_progress.finish(ckpt_step, str(self._ckpt_path or "không có checkpoint"))
-        except Exception as exc:
-            if load_progress is not None:
-                load_progress.fail(model_step, str(exc))
-            raise
-
+        target_dtype = self._cuda_dtype if self.device.type == "cuda" else self._park_dtype
+        self.model.to(device=self.device, dtype=target_dtype)
+        self.dtype = target_dtype
         self.model.eval()
         self.sr = self.preprocess.sample_rate
         inf = self.config.get("inference") or {}
         md = inf.get("max_duration_sec")
         self.max_duration_sec = None if md is None or md <= 0 else float(md)
         self.cmudict = CMUDict(self.config["paths"].get("cmudict_path"))
+
+    def to(self, device: str | torch.device) -> "L2MDDPredictor":
+        """Move model safely between GPU (float16) and CPU RAM (keeping compact weights)."""
+        target = torch.device(device)
+        if target.type == "cuda" and not torch.cuda.is_available():
+            target = torch.device("cpu")
+        target_dtype = self._cuda_dtype if target.type == "cuda" else self._park_dtype
+        if self.device != target or self.dtype != target_dtype:
+            self.model.to(device=target, dtype=target_dtype)
+            self.device = target
+            self.dtype = target_dtype
+        return self
 
     def _phones_from_text(self, text: str):
         return _words_to_phones_and_ranges(self.cmudict, text)
@@ -298,8 +316,13 @@ class L2MDDPredictor:
         from models.pronunciation_scorer import phones_to_word_ipa
         word_ipas = [phones_to_word_ipa(tokens[s:e]) for s, e in ranges]
 
+        compute_dtype = self._cuda_dtype if self.device.type == "cuda" else torch.float32
+        if next(self.model.parameters()).dtype != compute_dtype:
+            self.model.to(dtype=compute_dtype)
+            self.dtype = compute_dtype
+
         res = self.model.scan_phonemes(
-            waveform=wav.to(self.device),
+            waveform=wav.to(device=self.device, dtype=compute_dtype),
             wav_length=torch.tensor([wav.shape[0]], device=self.device),
             phoneme_tokens=tokens,
             words=words,

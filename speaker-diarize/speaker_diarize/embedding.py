@@ -57,9 +57,8 @@ def resolve_eres2net_model(model_id: str | None = None) -> str:
     Xác định đường dẫn checkpoint hợp lệ cho ERes2Net:
     1. Nếu model_id được truyền vào và thư mục chứa pretrained_eres2net.pt (> 10MB) -> Dùng model_id.
     2. Nếu thư mục mặc định trong speaker-diarize chứa pretrained_eres2net.pt (> 10MB) -> Dùng mặc định.
-    3. Tìm kiếm trong /kaggle/working và /kaggle/input xem có thư mục chứa pretrained_eres2net.pt (> 10MB) -> Dùng thư mục đó.
-    4. Tải trực tiếp qua HTTP resolve URL (bỏ qua API rate-limit của ModelScope).
-    5. Fallback qua snapshot_download('iic/speech_eres2net_large_200k_sv_zh-cn_16k-common').
+    3. Tải trực tiếp qua HTTP resolve URL (bỏ qua API rate-limit của ModelScope).
+    4. Fallback qua snapshot_download('iic/speech_eres2net_large_200k_sv_zh-cn_16k-common').
     """
     # 1. Kiểm tra model_id truyền vào
     if model_id and os.path.isdir(model_id):
@@ -75,17 +74,7 @@ def resolve_eres2net_model(model_id: str | None = None) -> str:
         if os.path.isfile(pt_path) and os.path.getsize(pt_path) > 10_000_000 and os.path.isfile(cfg_path):
             return DEFAULT_MODEL_ID
 
-    # 3. Tìm kiếm trong Kaggle directories (/kaggle/working, /kaggle/input)
-    for search_root in ["/kaggle/working", "/kaggle/input"]:
-        if os.path.exists(search_root):
-            for root, dirs, files in os.walk(search_root):
-                if "pretrained_eres2net.pt" in files and "configuration.json" in files:
-                    pt_path = os.path.join(root, "pretrained_eres2net.pt")
-                    if os.path.getsize(pt_path) > 10_000_000:
-                        print(f"[ERes2Net] Found valid checkpoint at: {root}")
-                        return root
-
-    # 4. Tải trực tiếp qua HTTP resolve URL vào DEFAULT_MODEL_ID
+    # 3. Tải trực tiếp qua HTTP resolve URL vào DEFAULT_MODEL_ID
     if _download_eres2net_files(DEFAULT_MODEL_ID):
         return DEFAULT_MODEL_ID
 
@@ -168,6 +157,19 @@ class ERes2NetEmbedder:
                     print(f"[{name}] ✅ Raw PyTorch model extracted — embed_direct/embed_batch enabled (zero I/O)")
         except Exception as e:
             print(f"[{name}] ⚠️ Could not extract raw model ({e}), falling back to file-based embed()")
+
+    def to(self, device: str | torch.device) -> "ERes2NetEmbedder":
+        """Move underlying ERes2Net model between GPU and CPU for VRAM orchestration."""
+        target = str(device)
+        if not torch.cuda.is_available() and target.startswith("cuda"):
+            target = "cpu"
+        self.device = target
+        if self._raw_model is not None:
+            self._raw_model.to(target)
+        model_obj = getattr(self.sv_pipeline, "model", None)
+        if model_obj is not None and isinstance(model_obj, torch.nn.Module):
+            model_obj.to(target)
+        return self
 
     @staticmethod
     def _to_wav(audio: np.ndarray | torch.Tensor) -> np.ndarray:

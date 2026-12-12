@@ -1,11 +1,11 @@
-# Pronunciation Assessment — Kaggle/Local Edition
+# Pronunciation Assessment — Local Edition
 project:
   seed: 42
   device: cuda
 
 paths:
   transformer_models_dir: transformer_models
-  pronunciation_checkpoint: transformer_models/pronunciation.pt
+  pronunciation_checkpoint: transformer_models/best_model.pt
   checkpoint_dir: checkpoints
   log_dir: logs
   cmudict_path: null
@@ -24,17 +24,20 @@ audio_preprocess:
 
 inference:
   device: cuda
+  torch_dtype: float16
   max_audio_duration_sec: 3600
   max_duration_sec: null
   max_upload_mb: 300
 
 asr:
-  engine: whisper  # Whisper Large-v3-Turbo English-only, Beam Search 5, Dynamic Context Prompting
-  model_name: openai/whisper-large-v3-turbo
+  engine: faster-whisper  # CTranslate2 Whisper Large-v3 (auto int8_float16/float16 CUDA / int8 CPU), Beam Search 5
+  model_name: large-v3
   language: en
   allowed_languages: [en]
   beam_size: 5
+  patience: 1.0
   device: cuda
+  compute_type: auto
   torch_dtype: float16
   max_new_tokens: 440
   lang_id:
@@ -94,7 +97,7 @@ nlp_scoring:
   rounding_step: 0.5
   llm_weight: 0.6
   nlp_weight: 0.4
-  llm_timeout_sec: 25
+  llm_timeout_sec: 60
 
 sentence_split:
   min_silence_sec: 0.35

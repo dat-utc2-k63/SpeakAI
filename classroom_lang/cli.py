@@ -11,7 +11,7 @@ from classroom_lang.analyzer import ClassroomAnalysisConfig, ClassroomLanguageAn
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Analyze EN/VI Language Timeline in a classroom recording (Whisper Word Timestamps + Lingua)."
+        description="Analyze EN/VI Language Timeline in a classroom recording (Whisper Acoustic LID)."
     )
     parser.add_argument("--audio", required=True, help="Path to full classroom audio file.")
     parser.add_argument("--device", default=None, help="Device override (e.g. cuda:0 or cpu).")

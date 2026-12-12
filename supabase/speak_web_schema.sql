@@ -116,16 +116,16 @@ create table if not exists public.global_settings (
   id integer primary key default 1,
   api_url text,
   llm_api_key text,
-  llm_api_url text default 'https://revidapi.com/v1/chat/completions',
-  llm_model text default 'deepseek-v4.1-flash',
+  llm_api_url text default 'https://api.deepseek.com/chat/completions',
+  llm_model text default 'deepseek-flash',
   updated_at timestamp with time zone default timezone('utc'::text, now())
 );
 
 -- Đồng bộ cột mới nếu chạy trên database đã tồn tại
 alter table public.global_settings
   add column if not exists llm_api_key text,
-  add column if not exists llm_api_url text default 'https://revidapi.com/v1/chat/completions',
-  add column if not exists llm_model text default 'deepseek-v4.1-flash';
+  add column if not exists llm_api_url text default 'https://api.deepseek.com/chat/completions',
+  add column if not exists llm_model text default 'deepseek-flash';
 
 -- Tự động migrate dữ liệu cũ nếu trước đó dùng cột gemini_*
 do $$
@@ -133,14 +133,14 @@ begin
   if exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'global_settings' and column_name = 'gemini_api_key') then
     update public.global_settings
     set llm_api_key = coalesce(llm_api_key, gemini_api_key),
-        llm_api_url = coalesce(nullif(llm_api_url, ''), gemini_api_url, 'https://revidapi.com/v1/chat/completions'),
-        llm_model = coalesce(nullif(llm_model, ''), case when gemini_model = 'gemini-3.8-flash' then 'deepseek-v4.1-flash' else gemini_model end, 'deepseek-v4.1-flash')
+        llm_api_url = coalesce(nullif(llm_api_url, ''), gemini_api_url, 'https://api.deepseek.com/chat/completions'),
+        llm_model = coalesce(nullif(llm_model, ''), case when gemini_model = 'gemini-3.8-flash' then 'deepseek-flash' else gemini_model end, 'deepseek-flash')
     where id = 1;
   end if;
 end $$;
 
 insert into public.global_settings (id, api_url, llm_api_url, llm_model)
-values (1, '', 'https://revidapi.com/v1/chat/completions', 'deepseek-v4.1-flash')
+values (1, '', 'https://api.deepseek.com/chat/completions', 'deepseek-flash')
 on conflict (id) do nothing;
 
 -- 2.4. TABLE: question_sets
@@ -625,8 +625,8 @@ set search_path = ''
 as $$
   select
     gs.api_url,
-    coalesce(gs.llm_api_url, 'https://revidapi.com/v1/chat/completions') as llm_api_url,
-    coalesce(gs.llm_model, 'deepseek-v4.1-flash') as llm_model
+    coalesce(gs.llm_api_url, 'https://api.deepseek.com/chat/completions') as llm_api_url,
+    coalesce(gs.llm_model, 'deepseek-flash') as llm_model
   from public.global_settings gs
   where gs.id = 1;
 $$;

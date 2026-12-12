@@ -91,8 +91,12 @@ class WavLMEncoder(nn.Module):
                     < wav_lengths.unsqueeze(1)
                 ).long()
             else:
-                # padded batch: trailing zeros from pad_sequence
-                attention_mask = (waveform.abs() > 1e-8).long()
+                # padded batch: use float32 comparison so float16 doesn't underflow 1e-8
+                attention_mask = (waveform.float().abs() > 1e-8).long()
+
+        target_dtype = next(self.wavlm.parameters()).dtype
+        if waveform.dtype != target_dtype:
+            waveform = waveform.to(dtype=target_dtype)
 
         if self._frozen:
             self.wavlm.eval()

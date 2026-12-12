@@ -1,7 +1,7 @@
 import { getServerEnv } from './env';
 
-const DEFAULT_ENDPOINT = 'https://revidapi.com/v1/chat/completions';
-const DEFAULT_MODEL = 'deepseek-v4.1-flash';
+const DEFAULT_ENDPOINT = 'https://api.deepseek.com/chat/completions';
+const DEFAULT_MODEL = 'deepseek-flash';
 
 export type FetchLike = typeof fetch;
 
@@ -232,13 +232,12 @@ export async function handleAiEvalRequest(req: Request, deps: AiEvalDependencies
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${testKey}`,
-          'x-api-key': testKey,
         },
         body: JSON.stringify({
           model: testModel,
           messages: [{ role: 'user', content: 'Ping test. Reply with "OK".' }],
           max_tokens: 16,
-          enable_thinking: false,
+          thinking: { type: 'disabled' },
         }),
         signal: AbortSignal.timeout(20000),
       });
@@ -290,8 +289,20 @@ export async function handleAiEvalRequest(req: Request, deps: AiEvalDependencies
     safeMessages.push({ role: m.role, content: m.content });
   }
 
-  const temperatureRaw = Number(body?.temperature);
-  const temperature = Number.isFinite(temperatureRaw) ? Math.min(1, Math.max(0, temperatureRaw)) : 0.2;
+  const hasTemp = body?.temperature !== undefined && body?.temperature !== null && body?.temperature !== '';
+  const temperatureRaw = hasTemp ? Number(body?.temperature) : 0.0;
+  const temperature = Number.isFinite(temperatureRaw) ? Math.min(1, Math.max(0, temperatureRaw)) : 0.0;
+
+  const payload: Record<string, unknown> = {
+    model: defaultModel,
+    messages: safeMessages,
+    temperature,
+    max_tokens: 1024,
+    thinking: { type: 'disabled' },
+  };
+  if (body?.response_format !== 'text') {
+    payload.response_format = { type: 'json_object' };
+  }
 
   try {
     const upstreamRes = await fetchImpl(defaultEndpoint, {
@@ -299,15 +310,8 @@ export async function handleAiEvalRequest(req: Request, deps: AiEvalDependencies
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${storedApiKey}`,
-        'x-api-key': storedApiKey,
       },
-      body: JSON.stringify({
-        model: defaultModel,
-        messages: safeMessages,
-        temperature,
-        max_tokens: 2048,
-        enable_thinking: false,
-      }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(45000),
     });
 

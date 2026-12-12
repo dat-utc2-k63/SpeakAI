@@ -204,6 +204,10 @@ class L2MDDModel(nn.Module):
         if wav_length.dim() == 0:
             wav_length = wav_length.unsqueeze(0)
 
+        model_dtype = next(self.parameters()).dtype
+        if waveform.is_floating_point() and waveform.dtype != model_dtype:
+            waveform = waveform.to(dtype=model_dtype)
+
         frame_feats = self.wavlm(waveform, wav_lengths=wav_length)
         T = frame_feats.shape[1]
         frame_lengths = self.wavlm.frame_lengths_from_samples(wav_length)
@@ -226,7 +230,8 @@ class L2MDDModel(nn.Module):
         gat_nodes = self.phoneme_graph.forward_single(nodes, word_phone_ranges)
         mdd_logits = self.mdd_head(gat_nodes)
 
-        return mdd_logits, ctc_logits, spans
+        # Promote tiny logits tensors to float32 so softmax & -1e9 CTC masking never overflow float16
+        return mdd_logits.float(), ctc_logits.float(), spans
 
     @torch.no_grad()
     def scan_phonemes(
@@ -252,7 +257,7 @@ class L2MDDModel(nn.Module):
             waveform, wav_length, phoneme_tokens, word_phone_ranges
         )
 
-        probs = F.softmax(mdd_logits, dim=-1)
+        probs = F.softmax(mdd_logits.float(), dim=-1)
         preds = mdd_logits.argmax(-1).cpu().tolist()
         vocab = self.ctc_aligner.phoneme_vocab
 

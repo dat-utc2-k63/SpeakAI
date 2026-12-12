@@ -1,15 +1,16 @@
-"""Speech-to-text for automatic transcript (Whisper Large-v3 Bilingual EN/VI)."""
+"""Speech-to-text for automatic transcript using faster-whisper (CTranslate2)."""
 
 from __future__ import annotations
 
+import gc
 import os
 import re
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
-import torch.nn.functional as F
 import torchaudio
 import yaml
 
@@ -21,36 +22,60 @@ from paths import PRONUNCIATION_CONFIG, ROOT
 PathLike = Union[str, Path]
 WHISPER_SR = 16000
 WHISPER_CHUNK_SEC = 30.0
-WHISPER_DEFAULT_MODEL = "openai/whisper-large-v3-turbo"
-LOCAL_WHISPER_DIR = ROOT / "pretrained_models" / "whisper-large-v3-turbo"
+WHISPER_DEFAULT_MODEL = "large-v3-turbo"
+LOCAL_CT2_WHISPER_DIR = ROOT / "pretrained_models" / "faster-whisper-large-v3-turbo"
+LEGACY_WHISPER_ALIASES = frozenset({
+    "openai/whisper-large-v3-turbo",
+    "whisper-large-v3-turbo",
+    "large-v3-turbo",
+    "turbo",
+})
+LARGE_V3_ALIASES = frozenset({
+    "openai/whisper-large-v3",
+    "whisper-large-v3",
+    "large-v3",
+    "large",
+})
+LOCAL_CT2_LARGE_DIR = ROOT / "pretrained_models" / "faster-whisper-large-v3"
 DEFAULT_ALLOWED_LANGUAGES = ("en",)  # Strictly English-only: no Vietnamese detection/transcription
 
 
-def _local_whisper_ready(local_dir: Path = LOCAL_WHISPER_DIR) -> bool:
-    if not local_dir.is_dir() or not (local_dir / "config.json").is_file():
-        return False
-    return any(
-        (local_dir / fname).is_file()
-        for fname in ("model.safetensors", "model.safetensors.index.json", "pytorch_model.bin")
+def _local_whisper_ready(local_dir: Path = LOCAL_CT2_WHISPER_DIR) -> bool:
+    return (
+        local_dir.is_dir()
+        and (local_dir / "model.bin").is_file()
+        and (local_dir / "config.json").is_file()
     )
 
 
 def _resolve_whisper_model_name(model_name: Optional[str]) -> str:
     raw = (model_name or "").strip()
-    if not raw or raw == WHISPER_DEFAULT_MODEL:
-        if _local_whisper_ready(LOCAL_WHISPER_DIR):
-            return str(LOCAL_WHISPER_DIR)
-        return WHISPER_DEFAULT_MODEL
-
-    if os.path.exists(raw):
+    if raw and os.path.isdir(raw) and os.path.isfile(os.path.join(raw, "model.bin")):
         return raw
 
-    if raw.startswith("/") or raw.startswith("pretrained_models") or "\\" in raw or os.sep in raw:
-        if _local_whisper_ready(LOCAL_WHISPER_DIR):
-            return str(LOCAL_WHISPER_DIR)
+    raw_lower = raw.lower()
+    if not raw or raw_lower in LEGACY_WHISPER_ALIASES:
+        if _local_whisper_ready(LOCAL_CT2_WHISPER_DIR):
+            return str(LOCAL_CT2_WHISPER_DIR)
+        return WHISPER_DEFAULT_MODEL
+
+    if raw_lower in LARGE_V3_ALIASES:
+        if _local_whisper_ready(LOCAL_CT2_LARGE_DIR):
+            return str(LOCAL_CT2_LARGE_DIR)
+        return "large-v3"
+
+    if raw.startswith("pretrained_models") or "\\" in raw:
+        cand = Path(raw)
+        if not cand.is_absolute():
+            cand = ROOT / cand
+        if _local_whisper_ready(cand):
+            return str(cand)
+        if _local_whisper_ready(LOCAL_CT2_WHISPER_DIR):
+            return str(LOCAL_CT2_WHISPER_DIR)
         return WHISPER_DEFAULT_MODEL
 
     return raw
+
 
 _transcriber: Optional["WhisperTranscriber"] = None
 _transcriber_error: Optional[str] = None
@@ -62,28 +87,31 @@ def clean_whisper_hallucinations(text: str) -> str:
     if not text:
         return ""
 
-    # Remove bracketed/parenthesized annotations like [applause], (music), ***
     cleaned = re.sub(r"\[.*?\]|\(.*?\)", " ", text).strip()
     cleaned = re.sub(r"\*+", " ", cleaned).strip()
 
-    # Hallucination phrases (subtitles, youtube, silence triggers)
     lower = cleaned.lower().strip(" .,!?")
     hallucination_phrases = {
         "thank you for watching", "thanks for watching", "please subscribe",
         "subtitles by", "like and subscribe", "see you next time", "bye bye",
         "thank you so much for watching", "watch next", "translated by",
+        "the student answers", "the student answer",
     }
     for phrase in hallucination_phrases:
         if lower == phrase:
             return ""
         if lower.startswith(phrase + " "):
             cleaned = cleaned[len(phrase):].strip()
+            lower = cleaned.lower().strip(" .,!?")
         if lower.endswith(" " + phrase):
             cleaned = cleaned[:-len(phrase)].strip()
+            lower = cleaned.lower().strip(" .,!?")
 
-    # Collapse repetitive loops (e.g. "and then and then and then")
+    # Catch exact repeated meta-prompt phrases (e.g. "the student answers the student answer")
+    if lower and all(tok in ("the", "student", "answers", "answer", "teacher", "asks") for tok in re.findall(r"\w+", lower)):
+        return ""
+
     cleaned = re.sub(r"\b(\w+(?:\s+\w+){0,2})(?:\s+\1){2,}\b", r"\1", cleaned, flags=re.IGNORECASE)
-
     return " ".join(cleaned.split())
 
 
@@ -94,11 +122,9 @@ def _normalize_transcript(text: str, is_vietnamese: bool = False) -> str:
         return ""
 
     if is_vietnamese:
-        # Preserve Vietnamese characters, accents, and case
         text = re.sub(r"[^\w\s\u00C0-\u1EF9']", " ", text)
         return " ".join(text.split())
 
-    # English: expand numbers, standardize apostrophes, uppercase
     text = expand_numbers_in_text(text)
     text = text.replace("’", "'").replace("‘", "'")
     text = re.sub(r"[^\w\s']", " ", text.upper())
@@ -113,21 +139,41 @@ def _load_asr_config() -> Dict[str, Any]:
     return {}
 
 
-def _parse_dtype(name: Optional[str], device: torch.device) -> torch.dtype:
+def _resolve_compute_type(
+    requested: Optional[str],
+    device: torch.device,
+    model_name: Optional[str] = None,
+) -> str:
+    raw = (requested or "").strip().lower()
     if device.type != "cuda":
-        return torch.float32
-    if not name or name == "float16":
-        return torch.float16
-    if name == "bfloat16":
-        return torch.bfloat16
-    return torch.float32
+        if raw in ("int8", "float32", "int16"):
+            return raw
+        return "int8"
+
+    is_full_large = "large" in str(model_name or "").lower() and "turbo" not in str(model_name or "").lower()
+    total_vram_mb = 0.0
+    if torch.cuda.is_available():
+        try:
+            idx = int(device.index or 0)
+            total_vram_mb = torch.cuda.get_device_properties(idx).total_memory / (1024 * 1024)
+        except Exception:
+            total_vram_mb = 0.0
+
+    if raw in ("", "auto"):
+        if is_full_large and 0 < total_vram_mb < 6500.0:
+            return "int8_float16"
+        return "float16"
+    if raw in ("float16", "int8_float16", "int8", "bfloat16", "float32"):
+        if raw == "float16" and is_full_large and 0 < total_vram_mb < 6500.0:
+            return "int8_float16"
+        return raw
+    return "int8_float16" if (is_full_large and 0 < total_vram_mb < 6500.0) else "float16"
 
 
 class WhisperTranscriber:
     """
-    Bilingual Whisper ASR (EN/VI) — default: openai/whisper-large-v3-turbo (128-mel).
-    Restricts language detection to allowed_languages (default: ('en', 'vi'))
-    and returns both acoustic probabilities and combined Vietnamese percentage.
+    Faster-Whisper (CTranslate2) ASR — default: large-v3 (auto int8_float16/float16 on CUDA, int8 on CPU).
+    Supports fast VRAM offload/restore via CTranslate2 unload_model(to_cpu=True) / load_model(keep_cache=True).
     """
 
     def __init__(
@@ -135,85 +181,114 @@ class WhisperTranscriber:
         model_name: str = WHISPER_DEFAULT_MODEL,
         language: str = "auto",
         device: Optional[str] = None,
-        load_progress: Optional[Any] = None,
         torch_dtype: Optional[str] = "float16",
+        compute_type: Optional[str] = None,
         max_new_tokens: int = 440,
         asr_config: Optional[Dict[str, Any]] = None,
         allowed_languages: Optional[Sequence[str]] = None,
+        cpu_threads: int = 0,
     ):
-        from transformers import WhisperForConditionalGeneration, WhisperProcessor
+        from faster_whisper import WhisperModel
 
         asr_cfg = asr_config if asr_config is not None else _load_asr_config()
-        self.device = torch.device(
-            device or resolve_device({"asr": asr_cfg}, asr_cfg.get("device"))
-        )
+        resolved = device or resolve_device({"asr": asr_cfg}, asr_cfg.get("device"))
+        self.device = torch.device(resolved)
+        if self.device.type == "cuda" and not torch.cuda.is_available():
+            self.device = torch.device("cpu")
+
         lang_cand = (language or asr_cfg.get("language", "en")).strip().lower()
         self.language = "en" if lang_cand in ("auto", "", "none", "en", "english") else lang_cand
+        self._explicit_auto = lang_cand in ("auto", "", "none")
 
         raw_allowed = allowed_languages or asr_cfg.get("allowed_languages") or DEFAULT_ALLOWED_LANGUAGES
-        norm_allowed = []
+        norm_allowed: List[str] = []
         for code in raw_allowed:
             c = str(code).strip().lower()
             if c and c not in norm_allowed:
                 norm_allowed.append(c)
-        norm_allowed = [c for c in norm_allowed if c not in ("vi", "vie", "vietnamese")] or ["en"]
-        self.allowed_languages: Tuple[str, ...] = tuple(norm_allowed)
+        if not self._explicit_auto and not (allowed_languages and "vi" in [str(x).lower() for x in allowed_languages]):
+            norm_allowed = [c for c in norm_allowed if c not in ("vi", "vie", "vietnamese")] or ["en"]
+        self.allowed_languages: Tuple[str, ...] = tuple(norm_allowed or ["en"])
 
         self.model_name = _resolve_whisper_model_name(model_name)
-        self.max_new_tokens = max_new_tokens
-        self.beam_size = int(asr_cfg.get("beam_size", 4))
-        dtype = _parse_dtype(torch_dtype, self.device)
+        self.max_new_tokens = int(max_new_tokens or asr_cfg.get("max_new_tokens", 440))
+        self.beam_size = int(asr_cfg.get("beam_size", 5))
+        self.patience = float(asr_cfg.get("patience", 1.0))
+        self._cpu_threads = int(cpu_threads or asr_cfg.get("cpu_threads", 0))
 
-        is_local = bool(self.model_name and os.path.isdir(self.model_name))
-        if load_progress is not None:
-            load_progress.start("whisper_proc", self.model_name)
-        proc_kw = {"local_files_only": True} if is_local else {}
-        self.processor = WhisperProcessor.from_pretrained(self.model_name, **proc_kw)
-        if load_progress is not None:
-            load_progress.finish("whisper_proc", self.model_name)
-            load_progress.start("whisper_model", self.model_name)
+        req_compute = compute_type or asr_cfg.get("compute_type") or torch_dtype or asr_cfg.get("torch_dtype") or "auto"
+        self.compute_type = _resolve_compute_type(req_compute, self.device, model_name=self.model_name)
+        self._cuda_device: Optional[torch.device] = self.device if self.device.type == "cuda" else None
+        self._cuda_compute_type = _resolve_compute_type(req_compute, torch.device("cuda"), model_name=self.model_name)
 
-        load_kw: Dict[str, Any] = {}
-        if is_local:
-            load_kw["local_files_only"] = True
-        if self.device.type == "cuda" and dtype != torch.float32:
-            load_kw["torch_dtype"] = dtype
-        try:
-            import accelerate  # noqa: F401
-            load_kw["low_cpu_mem_usage"] = True
-        except ImportError:
-            pass
+        is_local = os.path.isdir(self.model_name)
+        fw_device = "cuda" if self.device.type == "cuda" else "cpu"
+        fw_index = int(self.device.index or 0) if self.device.type == "cuda" else 0
 
-        self.model = WhisperForConditionalGeneration.from_pretrained(self.model_name, **load_kw)
-        if getattr(self.model, "generation_config", None) is not None:
-            self.model.generation_config.max_length = None
-        self.model.to(self.device)
-        self.model.eval()
+        self.model = WhisperModel(
+            self.model_name,
+            device=fw_device,
+            device_index=fw_index,
+            compute_type=self.compute_type,
+            cpu_threads=self._cpu_threads,
+            local_files_only=is_local,
+        )
+        self._ct2_lock = threading.Lock()
 
-        if load_progress is not None:
-            load_progress.finish("whisper_model", self.model_name)
+    def ensure_loaded(self) -> None:
+        """Ensure CTranslate2 model weights are loaded on its target device."""
+        ct2 = getattr(self.model, "model", None)
+        if ct2 is not None and hasattr(ct2, "model_is_loaded") and not ct2.model_is_loaded:
+            ct2.load_model(keep_cache=True)
 
-    def _get_allowed_lang_token_ids(self) -> Dict[str, int]:
-        gen_cfg = getattr(self.model, "generation_config", None)
-        lang_to_id = getattr(gen_cfg, "lang_to_id", None) or {}
-        tok = getattr(self.processor, "tokenizer", None)
-        unk_id = getattr(tok, "unk_token_id", None) if tok is not None else None
-        mapping: Dict[str, int] = {}
-        for code in self.allowed_languages:
-            tid = lang_to_id.get(f"<|{code}|>")
-            if tid is None:
-                tid = lang_to_id.get(code)
-            if tid is None and tok is not None and hasattr(tok, "convert_tokens_to_ids"):
-                cand = tok.convert_tokens_to_ids(f"<|{code}|>")
-                if isinstance(cand, int) and cand >= 0 and cand != unk_id:
-                    tid = cand
-            if isinstance(tid, int) and tid >= 0:
-                mapping[code] = int(tid)
-        return mapping
+    def to(self, device: str | torch.device) -> "WhisperTranscriber":
+        """Park CTranslate2 model to CPU RAM (to_cpu=True) or restore onto GPU (keep_cache=True)."""
+        target = torch.device(device)
+        if target.type == "cuda" and not torch.cuda.is_available():
+            target = torch.device("cpu")
 
-    def detect_language_probs(self, input_features: torch.Tensor) -> Tuple[str, Dict[str, float]]:
+        ct2 = getattr(self.model, "model", None)
+        with self._ct2_lock:
+            if target.type == "cpu":
+                if self.device.type == "cuda" and ct2 is not None:
+                    if getattr(ct2, "model_is_loaded", True):
+                        ct2.unload_model(to_cpu=True)
+                    self.device = torch.device("cpu")
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                return self
+
+            # Target is CUDA
+            if self._cuda_device is None:
+                from faster_whisper import WhisperModel
+
+                is_local = os.path.isdir(self.model_name)
+                fw_index = int(target.index or 0)
+                self.model = WhisperModel(
+                    self.model_name,
+                    device="cuda",
+                    device_index=fw_index,
+                    compute_type=self._cuda_compute_type,
+                    cpu_threads=self._cpu_threads,
+                    local_files_only=is_local,
+                )
+                self._cuda_device = target
+                self.compute_type = self._cuda_compute_type
+                self.device = target
+                return self
+
+            if ct2 is not None and not getattr(ct2, "model_is_loaded", True):
+                ct2.load_model(keep_cache=True)
+            self.device = self._cuda_device
+            return self
+
+    def detect_language_probs(
+        self,
+        wav_or_features: Union[torch.Tensor, np.ndarray],
+    ) -> Tuple[str, Dict[str, float]]:
         """
-        Detect language restricted strictly to self.allowed_languages (default: EN vs VI)
+        Detect language restricted strictly to self.allowed_languages (e.g. EN vs VI)
         and return (best_language, {lang_code: probability}).
         """
         allowed = self.allowed_languages or DEFAULT_ALLOWED_LANGUAGES
@@ -224,163 +299,214 @@ class WhisperTranscriber:
         if str(self.model_name).lower().endswith(".en"):
             return "en", {c: (1.0 if c == "en" else 0.0) for c in allowed}
 
-        tid_map = self._get_allowed_lang_token_ids()
-        codes = [c for c in allowed if c in tid_map]
+        import ctranslate2
+        from faster_whisper.audio import pad_or_trim
 
-        if codes and callable(self.model):
-            try:
-                gen_cfg = getattr(self.model, "generation_config", None)
-                start_id = getattr(gen_cfg, "decoder_start_token_id", None)
-                if start_id is None:
-                    tok = getattr(self.processor, "tokenizer", None)
-                    if tok is not None and hasattr(tok, "convert_tokens_to_ids"):
-                        cand = tok.convert_tokens_to_ids("<|startoftranscript|>")
-                        if isinstance(cand, int) and cand >= 0:
-                            start_id = cand
-                if start_id is None:
-                    start_id = 50258
+        self.ensure_loaded()
+        ct2 = self.model.model
+        feat_ext = self.model.feature_extractor
+        nb_frames = int(getattr(feat_ext, "nb_max_frames", 3000))
 
-                batch_size = int(input_features.shape[0])
-                dec_ids = torch.full(
-                    (batch_size, 1),
-                    int(start_id),
-                    device=input_features.device,
-                    dtype=torch.long,
-                )
-                with torch.no_grad():
-                    out = self.model(
-                        input_features=input_features[:, :, :3000],
-                        decoder_input_ids=dec_ids,
-                        use_cache=False,
-                    )
-                logits = getattr(out, "logits", None)
-                tids = [tid_map[c] for c in codes]
-                if logits is not None and int(logits.shape[-1]) > max(tids):
-                    step_logits = logits[:, -1, :].float()
-                    sub_logits = step_logits[:, tids]
-                    probs_tensor = F.softmax(sub_logits, dim=-1).mean(dim=0)
-                    probs = {c: float(probs_tensor[i].item()) for i, c in enumerate(codes)}
-                    for c in allowed:
-                        probs.setdefault(c, 0.0)
-                    best_lang = max(codes, key=lambda c: probs[c])
-                    return best_lang, probs
-            except Exception:
-                pass
+        arr = (
+            wav_or_features.detach().cpu().float().numpy()
+            if isinstance(wav_or_features, torch.Tensor)
+            else np.asarray(wav_or_features, dtype=np.float32)
+        )
+        if arr.ndim == 1:
+            n_samples = int(getattr(feat_ext, "n_samples", WHISPER_SR * 30))
+            mels = feat_ext(arr[:n_samples])
+            mels = pad_or_trim(mels, length=nb_frames)[None, ...]
+        elif arr.ndim == 2:
+            mels = pad_or_trim(arr, length=nb_frames)[None, ...]
+        else:
+            mels = pad_or_trim(arr, length=nb_frames)
 
-        try:
-            tokens = self.model.detect_language(input_features)
-            lang_str = self.processor.tokenizer.decode(tokens[0]).strip().strip("<|>").lower()
-            if lang_str not in allowed:
-                lang_str = default_lang
-            probs = {c: (1.0 if c == lang_str else 0.0) for c in allowed}
-            return lang_str, probs
-        except Exception:
+        sv = ctranslate2.StorageView.from_array(np.ascontiguousarray(mels, dtype=np.float32))
+        results = ct2.detect_language(sv)[0]
+        raw_map = {str(tok).strip("<|>").lower(): float(prob) for tok, prob in results}
+
+        filtered = {c: raw_map.get(c, 0.0) for c in allowed}
+        total = sum(filtered.values())
+        if total > 0.0:
+            probs = {c: filtered[c] / total for c in allowed}
+        else:
             probs = {c: (1.0 if c == default_lang else 0.0) for c in allowed}
-            return default_lang, probs
+        best_lang = max(allowed, key=lambda c: probs[c])
+        return best_lang, probs
 
-    def detect_language(self, input_features: torch.Tensor) -> str:
-        """Detect language code restricted to self.allowed_languages ('en' or 'vi')."""
-        lang, _ = self.detect_language_probs(input_features)
+    def detect_language(self, wav_or_features: Union[torch.Tensor, np.ndarray]) -> str:
+        """Detect language code restricted to self.allowed_languages."""
+        lang, _ = self.detect_language_probs(wav_or_features)
         return lang
 
-    def _generate_with_lang(
+    def detect_language_batch(
         self,
-        input_features: torch.Tensor,
-        forced_lang: Optional[str] = None,
+        audio_chunks: Sequence[np.ndarray],
+        *,
+        batch_size: int = 32,
+        progress_callback: Optional[Callable[[str], None]] = None,
+    ) -> List[Dict[str, float]]:
+        """
+        Batched 1-step CTranslate2 Whisper Acoustic LID (encode once -> detect_language + no_speech_prob).
+        Returns list of dicts with keys: raw_en, raw_vi, p_en, p_vi, p_nospeech.
+        """
+        if not audio_chunks:
+            return []
+
+        import ctranslate2
+        from faster_whisper.audio import pad_or_trim
+
+        self.ensure_loaded()
+        ct2 = self.model.model
+        feat_ext = self.model.feature_extractor
+        nb_frames = int(getattr(feat_ext, "nb_max_frames", 3000))
+        total = len(audio_chunks)
+        bs = max(1, int(batch_size))
+        outputs: List[Dict[str, float]] = []
+
+        for idx in range(0, total, bs):
+            sub = audio_chunks[idx : idx + bs]
+            if progress_callback and (
+                idx == 0 or (idx + bs) % (bs * 2) == 0 or idx + len(sub) >= total
+            ):
+                progress_callback(
+                    f"Đang phân tích âm học ngôn ngữ EN/VI ({min(total, idx + len(sub))}/{total} đoạn)..."
+                )
+
+            mel_batch = np.stack(
+                [pad_or_trim(feat_ext(np.asarray(c, dtype=np.float32)), length=nb_frames) for c in sub],
+                axis=0,
+            )
+            sv = ctranslate2.StorageView.from_array(np.ascontiguousarray(mel_batch, dtype=np.float32))
+            enc = ct2.encode(sv)
+            dl_batch = ct2.detect_language(enc)
+            gen_batch = ct2.generate(
+                enc,
+                [["<|startoftranscript|>"]] * len(sub),
+                max_length=2,
+                return_scores=False,
+                return_no_speech_prob=True,
+            )
+
+            for pairs, gen_res in zip(dl_batch, gen_batch):
+                lang_map = {str(tok).strip("<|>").lower(): float(prob) for tok, prob in pairs}
+                raw_en = lang_map.get("en", 0.0)
+                raw_vi = lang_map.get("vi", 0.0)
+                denom = raw_en + raw_vi
+                if denom > 0.0:
+                    p_en = raw_en / denom
+                    p_vi = raw_vi / denom
+                else:
+                    p_en = 0.5
+                    p_vi = 0.5
+                p_ns = float(getattr(gen_res, "no_speech_prob", 0.0) or 0.0)
+                outputs.append({
+                    "raw_en": raw_en,
+                    "raw_vi": raw_vi,
+                    "p_en": p_en,
+                    "p_vi": p_vi,
+                    "p_nospeech": p_ns,
+                })
+
+        return outputs
+
+    def _run_ct2_transcribe(
+        self,
+        wav_np: np.ndarray,
+        *,
+        language: Optional[str],
         prompt: Optional[str] = None,
     ) -> Tuple[str, str]:
-        """Generate transcription and return (raw_text, detected_language)."""
-        name = self.model_name.lower()
-        max_pos = getattr(getattr(self.model, "config", None), "max_target_positions", 448)
-        max_tokens = max(1, min(getattr(self, "max_new_tokens", 440), max_pos - 12))
-
-        # English-only checkpoints have no language tokens
-        if name.endswith(".en"):
-            ids = self.model.generate(input_features, max_new_tokens=max_tokens)
-            text = self.processor.batch_decode(ids, skip_special_tokens=True)[0]
-            return text, "en"
-
-        # Determine target language
-        target_lang = forced_lang
-        if not target_lang:
-            if self.language in ("auto", "", "none"):
-                target_lang = self.detect_language(input_features)
+        self.ensure_loaded()
+        model_max_len = int(getattr(self.model, "max_length", 448) or 448)
+        clean_prompt = (prompt or "").strip()
+        prompt_tokens = 8  # SOT + language + transcribe + notimestamps/timestamp tokens
+        if clean_prompt:
+            hf_tok = getattr(self.model, "hf_tokenizer", None)
+            if hf_tok is not None:
+                enc = hf_tok.encode(f" {clean_prompt}")
+                enc_ids = getattr(enc, "ids", enc)
+                max_prompt_ids = max(16, model_max_len // 2 - 16)
+                if len(enc_ids) > max_prompt_ids:
+                    enc_ids = enc_ids[-max_prompt_ids:]
+                    clean_prompt = hf_tok.decode(enc_ids, skip_special_tokens=True).strip()
+                prompt_tokens += 1 + len(enc_ids)
             else:
-                target_lang = self.language
+                prompt_tokens += 1 + len(clean_prompt.split()) * 2
 
-        # Decode with native language/task args first (required for whisper-large-v3 on transformers >= 4.41/5.x)
-        prompt_ids = None
-        if prompt:
-            try:
-                p_ids = self.processor.get_prompt_ids(prompt, return_tensors="pt")
-                prompt_ids = p_ids.to(self.device)
-            except Exception:
-                prompt_ids = None
+        remaining = max(16, model_max_len - prompt_tokens - 4)
+        eff_max_new = min(self.max_new_tokens, remaining) if self.max_new_tokens > 0 else None
 
-        prompt_len = int(prompt_ids.shape[-1]) if prompt_ids is not None else 0
-        max_tokens = max(1, min(max_tokens, max_pos - prompt_len - 16))
-
-        beam_size = getattr(self, "beam_size", 4)
-        gen_kw: Dict[str, Any] = {
-            "max_new_tokens": max_tokens,
-            "language": target_lang,
+        trans_kw: Dict[str, Any] = {
+            "language": language or "en",
             "task": "transcribe",
-            "num_beams": beam_size,
+            "beam_size": self.beam_size,
+            "patience": self.patience,
             "no_repeat_ngram_size": 3,
+            "vad_filter": False,
+            "condition_on_previous_text": False,
+            "max_new_tokens": eff_max_new,
         }
-        if prompt_ids is not None:
-            gen_kw["prompt_ids"] = prompt_ids
+        if clean_prompt:
+            trans_kw["initial_prompt"] = clean_prompt
 
-        try:
-            ids = self.model.generate(
-                input_features,
-                **gen_kw,
-            )
-        except Exception:
-            # Legacy fallback with explicit forced_decoder_ids for older transformers
-            decoder_ids = self.processor.get_decoder_prompt_ids(
-                language=target_lang,
-                task="transcribe",
-            )
-            fallback_kw = {
-                "max_new_tokens": max_tokens,
-                "forced_decoder_ids": decoder_ids,
-                "num_beams": beam_size,
-                "no_repeat_ngram_size": 3,
-            }
-            if prompt_ids is not None:
-                fallback_kw["prompt_ids"] = prompt_ids
-            ids = self.model.generate(
-                input_features,
-                **fallback_kw,
-            )
+        def _collect_text(segs: Any) -> str:
+            parts: List[str] = []
+            for seg in segs:
+                stxt = (seg.text or "").strip()
+                if not stxt:
+                    continue
+                if getattr(seg, "no_speech_prob", 0.0) >= 0.85 and getattr(seg, "avg_logprob", 0.0) <= -1.0:
+                    continue
+                parts.append(stxt)
+            return " ".join(parts)
 
-        text = self.processor.batch_decode(ids, skip_special_tokens=True)[0]
-        return text, target_lang
+        segments, info = self.model.transcribe(wav_np, **trans_kw)
+        raw_text = _collect_text(segments)
+        used_lang = getattr(info, "language", None) or language or "en"
+
+        # Guard against prompt-echo hallucination using contiguous 3-gram overlap or boilerplate leaks
+        # (avoids false positives on valid spelling turns like S-O-P-H-I-A against A-Z prompts).
+        if clean_prompt:
+            raw_tokens = re.findall(r"[a-z0-9']+", raw_text.lower())
+            prompt_tokens_list = re.findall(r"[a-z0-9']+", clean_prompt.lower())
+            cleaned_preview = clean_whisper_hallucinations(raw_text)
+            raw_trigrams = {tuple(raw_tokens[k : k + 3]) for k in range(max(0, len(raw_tokens) - 2))}
+            prompt_trigrams = {tuple(prompt_tokens_list[k : k + 3]) for k in range(max(0, len(prompt_tokens_list) - 2))}
+            has_phrase_echo = bool(raw_trigrams and (raw_trigrams & prompt_trigrams))
+            looks_like_prompt_echo = (
+                (not cleaned_preview)
+                or has_phrase_echo
+                or ("student answer" in raw_text.lower())
+            )
+            if looks_like_prompt_echo:
+                trans_kw.pop("initial_prompt", None)
+                segments_retry, info_retry = self.model.transcribe(wav_np, **trans_kw)
+                retry_text = _collect_text(segments_retry)
+                if clean_whisper_hallucinations(retry_text):
+                    raw_text = retry_text
+                    used_lang = getattr(info_retry, "language", None) or used_lang
+
+        return raw_text, str(used_lang).lower()
 
     def _transcribe_waveform_with_meta(
         self,
-        wav: torch.Tensor,
+        wav_np: np.ndarray,
         *,
         language_override: Optional[str] = None,
         prompt: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Process waveform tensor and return text and language metadata."""
+        """Process 1D float32 numpy waveform and return normalized transcript + metadata."""
         from infer.lang_id import compute_vietnamese_percent, text_looks_vietnamese
 
-        target_mode = (language_override or self.language or "auto").strip().lower()
-        inputs = self.processor(wav.numpy(), sampling_rate=WHISPER_SR, return_tensors="pt")
-        model_dtype = getattr(self.model, "dtype", None)
-        if model_dtype is not None:
-            input_features = inputs.input_features.to(device=self.device, dtype=model_dtype)
-        else:
-            input_features = inputs.input_features.to(self.device)
-            if self.device.type == "cuda" and input_features.dtype == torch.float32:
-                input_features = input_features.half()
+        target_mode = (language_override or ("auto" if self._explicit_auto else self.language) or "en").strip().lower()
 
-        # Pure forced-language mode (e.g., conversation/practice 'en'): skip language-ID forward pass
         if target_mode not in ("auto", "", "none"):
-            raw_text, used_lang = self._generate_with_lang(input_features, forced_lang=target_mode, prompt=prompt)
+            raw_text, used_lang = self._run_ct2_transcribe(
+                wav_np,
+                language=target_mode,
+                prompt=prompt,
+            )
             is_vi = used_lang in ("vi", "vie", "vietnamese")
             normalized_text = _normalize_transcript(raw_text, is_vietnamese=is_vi)
             return {
@@ -390,20 +516,22 @@ class WhisperTranscriber:
                 "is_vietnamese": is_vi,
             }
 
-        # Bilingual EN/VI auto mode (used by classroom language analysis)
-        detected_lang, lang_probs = self.detect_language_probs(input_features)
-        raw_text, used_lang = self._generate_with_lang(input_features, forced_lang=detected_lang)
+        # Bilingual auto mode (e.g., EN/VI)
+        detected_lang, lang_probs = self.detect_language_probs(wav_np)
+        raw_text, used_lang = self._run_ct2_transcribe(
+            wav_np,
+            language=detected_lang,
+            prompt=prompt,
+        )
 
         vi_prob = float(lang_probs.get("vi", 1.0 if used_lang == "vi" else 0.0))
         vi_stats = compute_vietnamese_percent(vi_prob, raw_text, detected_lang=used_lang)
-
         is_vi = (
             (used_lang in ("vi", "vie", "vietnamese"))
             or text_looks_vietnamese(raw_text)
             or (vi_stats["vi_percent"] >= 50.0)
         )
         final_lang = "vi" if is_vi else ("en" if used_lang not in ("vi", "vie", "vietnamese") else used_lang)
-
         normalized_text = _normalize_transcript(raw_text, is_vietnamese=is_vi)
         return {
             "text": normalized_text,
@@ -413,10 +541,9 @@ class WhisperTranscriber:
             **vi_stats,
         }
 
-    @torch.inference_mode()
     def transcribe_waveform(
         self,
-        wav: Union[torch.Tensor, Any],
+        wav: Union[torch.Tensor, np.ndarray, Any],
         sample_rate: int = WHISPER_SR,
         *,
         language: Optional[str] = None,
@@ -427,49 +554,51 @@ class WhisperTranscriber:
         from infer.lang_id import compute_vietnamese_percent
 
         if not isinstance(wav, torch.Tensor):
-            wav = torch.as_tensor(wav, dtype=torch.float32)
+            wav_t = torch.as_tensor(wav, dtype=torch.float32)
         else:
-            wav = wav.detach().cpu().float()
-        if wav.dim() > 1:
-            wav = wav.mean(0)
-        if sample_rate != WHISPER_SR and wav.numel() > 0:
-            wav = torchaudio.functional.resample(wav, sample_rate, WHISPER_SR)
+            wav_t = wav.detach().cpu().float()
+        if wav_t.dim() > 1:
+            wav_t = wav_t.mean(0)
+        if sample_rate != WHISPER_SR and wav_t.numel() > 0:
+            wav_t = torchaudio.functional.resample(wav_t, sample_rate, WHISPER_SR)
 
-        if wav.numel() == 0:
+        if wav_t.numel() == 0:
             raise ValueError("File audio rỗng")
         if not skip_vad_check:
-            peak_amp = float(wav.abs().max())
-            rms = float(torch.sqrt(torch.mean(wav ** 2)))
+            peak_amp = float(wav_t.abs().max())
+            rms = float(torch.sqrt(torch.mean(wav_t ** 2)))
             if peak_amp < 0.015 or rms < 0.003:
                 raise ValueError(f"Không phát hiện tiếng người trong audio (VAD: peak={peak_amp:.4f}, rms={rms:.4f})")
 
-        duration_sec = float(wav.shape[0]) / float(WHISPER_SR)
+        duration_sec = float(wav_t.shape[0]) / float(WHISPER_SR)
 
-        # Adaptive Peak Gain Normalization: optimize dynamic range for quiet child speech (-0.5 dBFS)
-        peak_val = float(wav.abs().max())
-        if peak_val > 1e-4:
+        # Adaptive Peak Gain Normalization for soft/child voices (skip pure quiet hiss rms < 0.008)
+        peak_val = float(wav_t.abs().max())
+        rms_val = float(torch.sqrt(torch.mean(wav_t ** 2)))
+        if peak_val > 1e-4 and rms_val >= 0.008:
             target_peak = 0.95
             gain = min(target_peak / peak_val, 4.0)
             if gain > 1.15:
-                wav = wav * gain
+                wav_t = wav_t * gain
 
+        wav_np = np.ascontiguousarray(wav_t.numpy(), dtype=np.float32)
         chunk_samples = int(WHISPER_CHUNK_SEC * WHISPER_SR)
-        target_mode = (language or self.language or "auto").strip().lower()
+        target_mode = (language or ("auto" if self._explicit_auto else self.language) or "en").strip().lower()
 
-        if wav.shape[0] <= chunk_samples:
-            res = self._transcribe_waveform_with_meta(wav, language_override=language, prompt=prompt)
+        if target_mode not in ("auto", "", "none") or wav_np.shape[0] <= chunk_samples:
+            res = self._transcribe_waveform_with_meta(wav_np, language_override=language, prompt=prompt)
             res["duration_sec"] = duration_sec
             return res
 
-        parts_text = []
-        parts_raw = []
-        detected_languages = []
-        is_vi_flags = []
-        chunk_weights = []
-        chunk_vi_probs = []
+        parts_text: List[str] = []
+        parts_raw: List[str] = []
+        detected_languages: List[str] = []
+        is_vi_flags: List[bool] = []
+        chunk_weights: List[float] = []
+        chunk_vi_probs: List[float] = []
 
-        for start in range(0, wav.shape[0], chunk_samples):
-            chunk = wav[start : start + chunk_samples]
+        for start in range(0, wav_np.shape[0], chunk_samples):
+            chunk = wav_np[start : start + chunk_samples]
             chunk_res = self._transcribe_waveform_with_meta(chunk, language_override=language, prompt=prompt)
             if chunk_res["text"] or chunk_res["raw_text"]:
                 parts_text.append(chunk_res["text"])
@@ -479,21 +608,15 @@ class WhisperTranscriber:
                 w_sec = max(0.1, float(chunk.shape[0]) / float(WHISPER_SR))
                 chunk_weights.append(w_sec)
                 if "acoustic_vi_percent" in chunk_res or "language_probs" in chunk_res:
-                    c_vi_prob = float((chunk_res.get("language_probs") or {}).get("vi", chunk_res.get("acoustic_vi_percent", 0.0) / 100.0))
+                    c_vi_prob = float(
+                        (chunk_res.get("language_probs") or {}).get(
+                            "vi", chunk_res.get("acoustic_vi_percent", 0.0) / 100.0
+                        )
+                    )
                     chunk_vi_probs.append(c_vi_prob)
 
         combined_text = " ".join(p for p in parts_text if p)
         combined_raw = " ".join(p for p in parts_raw if p)
-
-        if target_mode not in ("auto", "", "none"):
-            is_any_vi = any(is_vi_flags)
-            return {
-                "text": combined_text,
-                "raw_text": combined_raw,
-                "language": target_mode,
-                "is_vietnamese": is_any_vi,
-                "duration_sec": duration_sec,
-            }
 
         total_w = sum(chunk_weights) or 1.0
         avg_vi_prob = sum(p * w for p, w in zip(chunk_vi_probs, chunk_weights)) / total_w if chunk_vi_probs else 0.0
@@ -510,7 +633,6 @@ class WhisperTranscriber:
             **vi_stats,
         }
 
-    @torch.inference_mode()
     def transcribe_with_meta(
         self,
         audio_path: PathLike,
@@ -523,7 +645,6 @@ class WhisperTranscriber:
         wav = wav.mean(0)
         return self.transcribe_waveform(wav, sample_rate=sr, language=language, prompt=prompt)
 
-    @torch.inference_mode()
     def transcribe(self, audio_path: PathLike, prompt: Optional[str] = None) -> str:
         """Transcribe audio file and return normalized text string."""
         meta = self.transcribe_with_meta(audio_path, prompt=prompt)
@@ -534,16 +655,21 @@ def reset_transcriber() -> None:
     """Clear cached transcriber instance and free GPU memory."""
     global _transcriber, _transcriber_error
     with _lock:
+        if _transcriber is not None:
+            try:
+                ct2 = getattr(getattr(_transcriber, "model", None), "model", None)
+                if ct2 is not None and getattr(ct2, "model_is_loaded", False):
+                    ct2.unload_model(to_cpu=False)
+            except Exception:
+                pass
         _transcriber = None
         _transcriber_error = None
-        import gc
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
 
 def get_transcriber(
-    load_progress: Optional[Any] = None,
     device: Optional[str] = None,
     asr_config: Optional[Dict[str, Any]] = None,
 ) -> WhisperTranscriber:
@@ -560,23 +686,20 @@ def get_transcriber(
         try:
             asr = asr_config if asr_config is not None else _load_asr_config()
             target_device = device or asr.get("device")
-            engine = str(asr.get("engine", "")).strip().lower()
             model_name = str(asr.get("model_name", "")).strip()
 
             _transcriber = WhisperTranscriber(
                 model_name=model_name or WHISPER_DEFAULT_MODEL,
-                language=asr.get("language", "auto"),
+                language=asr.get("language", "en"),
                 device=target_device,
-                load_progress=load_progress,
                 torch_dtype=asr.get("torch_dtype", "float16"),
+                compute_type=asr.get("compute_type"),
                 max_new_tokens=int(asr.get("max_new_tokens", 440)),
                 asr_config=asr,
                 allowed_languages=asr.get("allowed_languages"),
             )
         except Exception as exc:
             _transcriber_error = str(exc)
-            if load_progress is not None:
-                load_progress.fail_running(str(exc))
             raise RuntimeError(_transcriber_error) from exc
         return _transcriber
 

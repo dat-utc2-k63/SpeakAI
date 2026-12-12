@@ -103,17 +103,17 @@ class MultiTaskHeads(nn.Module):
 
         out: Dict[str, torch.Tensor] = {}
         for aspect, head in self.utt_heads.items():
-            out[f"utterance_{aspect}"] = head(utt_repr.unsqueeze(0)).squeeze(0)
+            out[f"utterance_{aspect}"] = head(utt_repr.unsqueeze(0)).squeeze(0).float()
         for aspect, head in self.word_heads.items():
             if word_repr.shape[0] > 0:
-                out[f"word_{aspect}"] = head(word_repr)
+                out[f"word_{aspect}"] = head(word_repr).float()
             else:
-                out[f"word_{aspect}"] = phoneme_embeddings.new_zeros(0)
+                out[f"word_{aspect}"] = phoneme_embeddings.new_zeros(0, dtype=torch.float32)
         for aspect, head in self.phoneme_heads.items():
             if phoneme_embeddings.shape[0] > 0:
-                out[f"phoneme_{aspect}"] = head(phoneme_embeddings)
+                out[f"phoneme_{aspect}"] = head(phoneme_embeddings).float()
             else:
-                out[f"phoneme_{aspect}"] = phoneme_embeddings.new_zeros(0)
+                out[f"phoneme_{aspect}"] = phoneme_embeddings.new_zeros(0, dtype=torch.float32)
         return out
 
     def forward_batch(

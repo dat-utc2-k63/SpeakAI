@@ -43,7 +43,7 @@ if _DIARIZE_PKG_DIR not in sys.path:
 class ClassroomAnalysisConfig:
     """Configuration for Denoised, Speech-Only Classroom EN/VI/Silence Analysis."""
 
-    model_name: str = "openai/whisper-large-v3-turbo"
+    model_name: str = "large-v3-turbo"
     highpass_hz: float = 85.0
     enable_denoise: bool = True
     denoise_chunk_sec: float = 60.0
@@ -350,14 +350,16 @@ class ClassroomLanguageAnalyzer:
     def _get_transcriber(self) -> Any:
         if self._transcriber is not None:
             return self._transcriber
-        dtype = "float16" if str(self.device).startswith("cuda") else "float32"
+        dtype = "float16" if str(self.device).startswith("cuda") else "int8"
         self._transcriber = get_transcriber(
             device=self.device,
             asr_config={
+                "engine": "faster-whisper",
                 "model_name": self.config.model_name,
                 "language": "auto",
                 "allowed_languages": ["en", "vi"],
                 "device": self.device,
+                "compute_type": dtype,
                 "torch_dtype": dtype,
             },
         )
@@ -537,20 +539,48 @@ class ClassroomLanguageAnalyzer:
                 "timeline": [],
             }
 
-        # 2. Fast 1-Step Batched Whisper Acoustic LID (Zero Hallucination)
+        # 2. Fast 1-Step Batched Faster-Whisper Acoustic LID (Zero Hallucination)
         transcriber = self._get_transcriber()
-        model = transcriber.model
-        processor = transcriber.processor
-        tokenizer = processor.tokenizer
-        device = transcriber.device
-        dtype = model.dtype
-
         if progress_callback:
             progress_callback(f"Đang phân tích âm học ngôn ngữ EN/VI ({len(chunk_items)} đoạn)...")
 
-        classified_chunks = self._classify_chunks_acoustic(
-            chunk_items, model, processor, tokenizer, device, dtype, progress_callback=progress_callback
-        )
+        if hasattr(transcriber, "detect_language_batch"):
+            is_cuda = str(getattr(transcriber, "device", self.device)).startswith("cuda") or torch.cuda.is_available()
+            batch_size = self.config.lang_id_batch_size_cuda if is_cuda else 4
+            lid_results = transcriber.detect_language_batch(
+                [it["audio"] for it in chunk_items],
+                batch_size=batch_size,
+                progress_callback=progress_callback,
+            )
+            classified_chunks = []
+            for item, lid in zip(chunk_items, lid_results):
+                p_en = float(lid["p_en"])
+                p_vi = float(lid["p_vi"])
+                raw_en = float(lid.get("raw_en", p_en))
+                raw_vi = float(lid.get("raw_vi", p_vi))
+                p_ns = float(lid.get("p_nospeech", 0.0))
+
+                if p_ns > 0.65 and (raw_en + raw_vi) < 0.15:
+                    lang = "unknown"
+                elif p_vi > 0.45:
+                    lang = "vi"
+                else:
+                    lang = "en"
+
+                item_copy = dict(item)
+                item_copy["language"] = lang
+                item_copy["p_en"] = p_en
+                item_copy["p_vi"] = p_vi
+                classified_chunks.append(item_copy)
+        else:
+            model = transcriber.model
+            processor = transcriber.processor
+            tokenizer = processor.tokenizer
+            device = transcriber.device
+            dtype = model.dtype
+            classified_chunks = self._classify_chunks_acoustic(
+                chunk_items, model, processor, tokenizer, device, dtype, progress_callback=progress_callback
+            )
 
         # 3. Group into chronological timeline
         if progress_callback:

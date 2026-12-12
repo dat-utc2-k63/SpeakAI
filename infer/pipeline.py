@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import json
+import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -19,12 +22,68 @@ from data.silence_split import SilenceSplitConfig, export_diarization_clips, spl
 from infer.lang_id import is_vietnamese_segment
 
 from infer.pronunciation import Predictor, L2MDDPredictor
-from infer.transcribe import transcribe_audio, transcribe_audio_with_meta
+from infer.transcribe import get_transcriber, transcribe_audio_with_meta
 from infer.device_utils import resolve_device
-from infer.diarize_and_transcribe import build_context_prompt_for_turn
 from infer.asr_error_correction import AsrErrorCorrector
 from models.pronunciation_scorer import PronunciationScorer
 from paths import SPEAKER_DIARIZE_DIR, PRONUNCIATION_CONFIG, ROOT
+
+_BACKCHANNEL_TOKENS = frozenset({
+    "ok", "okay", "cool", "great", "good", "very good", "nice", "yes", "yeah",
+    "right", "all right", "alright", "uh huh", "mm", "mmm", "hmm",
+    "thank you", "thanks", "wow", "oh", "awesome",
+})
+
+
+def _is_pure_backchannel(text: str) -> bool:
+    """True when an intervening teacher utterance is only brief encouragement, not a question or topic hint."""
+    cleaned = re.sub(r"[^\w\s']", " ", (text or "").lower()).strip()
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return True
+    if "?" in (text or ""):
+        return False
+    return cleaned in _BACKCHANNEL_TOKENS
+
+
+def build_context_prompt_for_turn(teacher_text: Optional[str]) -> Optional[str]:
+    """Provide strictly unbiased structural Whisper prompt only for letter-by-letter spelling turns."""
+    if not teacher_text:
+        return None
+    if re.search(r"\bspell(?:ing)?\b", teacher_text.lower()):
+        return "A-B-C-D-E-F-G-H-I-J-K-L-M-N-O-P-Q-R-S-T-U-V-W-X-Y-Z."
+    return None
+
+
+def _attach_teacher_prompts(
+    candidates: List[Dict[str, Any]],
+    teacher_sentences: Optional[List[Dict[str, Any]]],
+) -> None:
+    """Attach full preceding teacher prompt (joining consecutive question fragments) to each student turn."""
+    if not teacher_sentences or not candidates:
+        return
+    prev_student_end = 0.0
+    for cand in candidates:
+        s_start = float(cand.get("start_sec", 0.0))
+        s_end = float(cand.get("end_sec", s_start))
+        prec_all = [
+            t for t in teacher_sentences
+            if float(t.get("start_sec", 0.0)) < s_start and float(t.get("end_sec", 0.0)) <= s_start + 1.5
+        ]
+        if prec_all:
+            since_prev = [
+                t for t in prec_all
+                if float(t.get("start_sec", 0.0)) >= prev_student_end - 0.15
+            ]
+            chosen = since_prev if since_prev else prec_all[-1:]
+            prompt_text = " ".join(
+                (t.get("transcript") or "").strip()
+                for t in chosen
+                if (t.get("transcript") or "").strip()
+            )
+            if prompt_text:
+                cand["teacher_prompt"] = prompt_text
+        prev_student_end = max(prev_student_end, s_end)
 
 SCORE_KEYS = (
     "accuracy", "fluency", "prosodic", "total",
@@ -279,19 +338,14 @@ class SpeakingPipeline:
         pronunciation_ckpt: Optional[str] = None,
         l2_mdd_ckpt: Optional[str] = None,
         enable_feedback: bool = True,
-        load_progress: Optional[Any] = None,
         asr_device: Optional[str] = None,
         diarize_device: Optional[str] = None,
     ):
         config_path = Path(config_path or PRONUNCIATION_CONFIG)
-        if load_progress is not None:
-            load_progress.start("config")
         with open(config_path, encoding="utf-8") as f:
             self.config = yaml.safe_load(f)
-        if load_progress is not None:
-            load_progress.finish("config")
 
-        # ── Multi-GPU Resolution (Kaggle 2x T4 or single GPU/CPU) ──
+        # Resolve local GPU/CPU target devices and low-VRAM orchestration (< 6.5 GB VRAM)
         num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
         if num_gpus >= 2:
             self.device = resolve_device(self.config, device or "cuda:1")
@@ -302,55 +356,76 @@ class SpeakingPipeline:
             self.asr_device = asr_device or (self.config.get("asr") or {}).get("device") or self.device
             self.diarize_device = diarize_device or self.device
 
-        print(f"[Pipeline Parallelism] Devices: Scoring={self.device} | Whisper ASR={self.asr_device} | Diarizer={self.diarize_device}", flush=True)
+        self._cuda_target = self.device if str(self.device).startswith("cuda") else None
+        total_vram_mb = 0.0
+        if self._cuda_target and torch.cuda.is_available():
+            try:
+                idx = torch.device(self._cuda_target).index or 0
+                total_vram_mb = torch.cuda.get_device_properties(idx).total_memory / (1024 * 1024)
+            except Exception:
+                total_vram_mb = 0.0
+
+        low_vram_env = os.getenv("SPEAKAI_LOW_VRAM", "auto").strip().lower()
+        if low_vram_env in ("1", "true", "yes"):
+            self._low_vram = bool(self._cuda_target)
+        elif low_vram_env in ("0", "false", "no"):
+            self._low_vram = False
+        else:
+            self._low_vram = bool(self._cuda_target) and (0 < total_vram_mb < 6500.0)
+
+        self._vram_lock = threading.Lock()
+        self._active_stage = "idle"
+        init_device = "cpu" if self._low_vram else self.device
+        init_asr_device = "cpu" if self._low_vram else self.asr_device
+        init_diar_device = "cpu" if self._low_vram else self.diarize_device
+
+        mode_label = f"Low-VRAM AutoSwap ({total_vram_mb:.0f} MB)" if self._low_vram else "Pinned"
+        print(
+            f"[Pipeline] Mode={mode_label} | Target Scoring={self.device} | ASR={self.asr_device} | Diarizer={self.diarize_device}",
+            flush=True,
+        )
 
         asr_cfg = self.config.setdefault("asr", {})
-        asr_cfg["device"] = self.asr_device
+        asr_cfg["device"] = init_asr_device
         self.preprocess = PreprocessConfig.from_dict(self.config.get("audio_preprocess"))
         wavlm_name = self.config.get("wavlm", {}).get("model_name", "microsoft/wavlm-large")
-        
-        # ── Load Pronunciation Model (SpeechOcean762) on self.device (cuda:1) ──
+
+        # Load Pronunciation Model (SpeechOcean762)
         self.pronunciation = Predictor(
             config_path,
             pronunciation_ckpt,
-            self.device,
-            load_progress=load_progress,
-            model_step="pronunciation",
-            ckpt_step="pronunciation_ckpt",
+            init_device,
             wavlm_name=wavlm_name,
         )
         self.pronunciation.preprocess = self.preprocess
 
-        # ── Load L2-MDD Model on self.device (cuda:1) ──
+        # Load L2-MDD Model
         self.l2_mdd: Optional[L2MDDPredictor] = None
         try:
             self.l2_mdd = L2MDDPredictor(
                 config_path,
                 l2_mdd_ckpt,
-                self.device,
-                load_progress=load_progress,
-                model_step="l2_mdd",
-                ckpt_step="l2_mdd_ckpt",
+                init_device,
             )
             self.l2_mdd.preprocess = self.preprocess
-            print(f"[OK] L2-MDD model loaded successfully on {self.device}")
+            print(f"[OK] L2-MDD model loaded (initial device={init_device})")
         except Exception as e:
             print(f"[WARN] L2-MDD model not available: {e}")
             self.l2_mdd = None
-        
+
         if not SPEAKER_DIARIZE_DIR.is_dir():
             raise FileNotFoundError(f"speaker-diarize not found at {SPEAKER_DIARIZE_DIR}")
         if str(SPEAKER_DIARIZE_DIR) not in sys.path:
             sys.path.insert(0, str(SPEAKER_DIARIZE_DIR))
         from speaker_diarize.pipeline import TwoSpeakerSplitter
-        
-        # ── Load TwoSpeakerSplitter on self.diarize_device (cuda:0) ──
+
+        # Load TwoSpeakerSplitter (ERes2Net + DeepFilterNet)
         diar_cfg = self.config.get("diarization") or {}
         vad_thresh = float(diar_cfg.get("vad_threshold_db", -42.0))
         consec_gap = float(diar_cfg.get("consecutive_merge_gap_sec", 2.5))
         min_sim_thresh = float(diar_cfg.get("min_similarity_threshold", 0.40))
         self.diarizer = TwoSpeakerSplitter(
-            device=self.diarize_device,
+            device=init_diar_device,
             vad_threshold_db=vad_thresh,
             cluster_window_sec=1.5,
             boundary_window_sec=0.5,
@@ -362,15 +437,99 @@ class SpeakingPipeline:
             boundary_step_sec=0.15,
             min_similarity_threshold=min_sim_thresh,
         )
-        
-        # ── Load Whisper Transcriber on self.asr_device (cuda:0) ──
-        from infer.transcribe import get_transcriber
+
+        # Load Faster-Whisper Transcriber (initialize CUDA context first so to("cpu")/to("cuda") uses fast CT2 cache)
+        asr_cfg["device"] = self.asr_device
         self._asr_cfg = asr_cfg
-        get_transcriber(load_progress, device=self.asr_device, asr_config=self._asr_cfg)
+        self._transcriber = get_transcriber(device=self.asr_device, asr_config=self._asr_cfg)
+        if self._low_vram:
+            self._transcriber.to("cpu")
+            self._asr_cfg["device"] = "cpu"
 
         self.enable_feedback = enable_feedback
         self.feedback_mode = "local"
         self._lang_id_cfg = self._asr_cfg.get("lang_id") or {}
+
+    def _free_vram_mb(self) -> float:
+        if not self._cuda_target or not torch.cuda.is_available():
+            return 0.0
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(torch.device(self._cuda_target))
+            return free_bytes / (1024 * 1024)
+        except Exception:
+            return 0.0
+
+    def ensure_stage(self, stage: str) -> None:
+        """Orchestrate GPU<->CPU residency across pipeline stages on low-VRAM GPUs."""
+        if not self._low_vram or not self._cuda_target or not torch.cuda.is_available():
+            return
+
+        with self._vram_lock:
+            target_gpu = self._cuda_target
+            tr = self._transcriber
+            diar_emb = getattr(self.diarizer, "embedder", None)
+
+            def _park_cpu(*objs: Any) -> None:
+                moved = False
+                for obj in objs:
+                    if obj is not None and hasattr(obj, "to"):
+                        cur = str(getattr(obj, "device", "cpu"))
+                        if cur != "cpu":
+                            obj.to("cpu")
+                            moved = True
+                if moved:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+
+            if stage == "idle":
+                _park_cpu(self.pronunciation, self.l2_mdd, tr, diar_emb)
+                self._active_stage = "idle"
+                return
+
+            if stage == "diarize":
+                _park_cpu(self.pronunciation, self.l2_mdd, tr)
+                if diar_emb is not None:
+                    diar_emb.to(target_gpu)
+                self._active_stage = "diarize"
+                return
+
+            if stage == "asr":
+                _park_cpu(self.pronunciation, self.l2_mdd, diar_emb)
+                if tr is not None:
+                    tr.to(target_gpu)
+                    self._asr_cfg["device"] = str(target_gpu)
+                self._active_stage = "asr"
+                return
+
+            if stage == "pronunciation":
+                _park_cpu(tr, diar_emb, self.l2_mdd)
+                self.pronunciation.to(target_gpu)
+                self._active_stage = "pronunciation"
+                return
+
+            if stage == "l2_mdd":
+                _park_cpu(tr, diar_emb, self.pronunciation)
+                if self.l2_mdd is not None:
+                    self.l2_mdd.to(target_gpu)
+                self._active_stage = "l2_mdd"
+                return
+
+            if stage == "score":
+                _park_cpu(tr, diar_emb)
+                free_mb = self._free_vram_mb()
+                need_both_mb = 1650.0 if self.l2_mdd is not None else 900.0
+                if free_mb >= need_both_mb:
+                    try:
+                        self.pronunciation.to(target_gpu)
+                        if self.l2_mdd is not None:
+                            self.l2_mdd.to(target_gpu)
+                        self._active_stage = "score_both"
+                        return
+                    except torch.cuda.OutOfMemoryError:
+                        _park_cpu(self.l2_mdd)
+                self.pronunciation.to(target_gpu)
+                self._active_stage = "pronunciation"
+                return
 
     def _diarize_two_speakers(
         self,
@@ -380,6 +539,7 @@ class SpeakingPipeline:
         teacher_embedding: Optional[Any] = None,
         student_embedding: Optional[Any] = None,
     ) -> Dict[str, Any]:
+        self.ensure_stage("diarize")
         result = self.diarizer.split_file(
             audio_path,
             output_dir,
@@ -586,11 +746,21 @@ class SpeakingPipeline:
         fb = self.enable_feedback if feedback is None else feedback
 
         # ── Run pronunciation model (SpeechOcean762) ──
-        pron_result = self.pronunciation.predict(
-            str(audio), transcript, fb, lang,
-            feedback_mode=feedback_mode, truncate=truncate,
-            apply_preprocess=apply_preprocess,
-        )
+        if self._low_vram and str(self.pronunciation.device) == "cpu":
+            self.ensure_stage("pronunciation")
+        try:
+            pron_result = self.pronunciation.predict(
+                str(audio), transcript, fb, lang,
+                feedback_mode=feedback_mode, truncate=truncate,
+                apply_preprocess=apply_preprocess,
+            )
+        except torch.cuda.OutOfMemoryError:
+            self.ensure_stage("pronunciation")
+            pron_result = self.pronunciation.predict(
+                str(audio), transcript, fb, lang,
+                feedback_mode=feedback_mode, truncate=truncate,
+                apply_preprocess=apply_preprocess,
+            )
 
         pron_scores = pron_result["scores"]
         pron_errors = pron_result["errors"]
@@ -601,11 +771,24 @@ class SpeakingPipeline:
         words_detail = []
         if self.l2_mdd is not None:
             try:
-                l2_result = self.l2_mdd.predict(
-                    str(audio), transcript, False, lang,
-                    feedback_mode=feedback_mode, truncate=truncate,
-                    apply_preprocess=apply_preprocess,
-                )
+                if self._low_vram and str(self.l2_mdd.device) == "cpu":
+                    if self._cuda_target and self._free_vram_mb() >= 950.0:
+                        self.l2_mdd.to(self._cuda_target)
+                    else:
+                        self.ensure_stage("l2_mdd")
+                try:
+                    l2_result = self.l2_mdd.predict(
+                        str(audio), transcript, False, lang,
+                        feedback_mode=feedback_mode, truncate=truncate,
+                        apply_preprocess=apply_preprocess,
+                    )
+                except torch.cuda.OutOfMemoryError:
+                    self.ensure_stage("l2_mdd")
+                    l2_result = self.l2_mdd.predict(
+                        str(audio), transcript, False, lang,
+                        feedback_mode=feedback_mode, truncate=truncate,
+                        apply_preprocess=apply_preprocess,
+                    )
                 l2_errors = l2_result.get("errors", {})
                 # Hybrid error detection:
                 # 1. Use L2-MDD if it detected phonological errors (contains rich ASHA diagnostic tips)
@@ -719,7 +902,8 @@ class SpeakingPipeline:
                 "message": f"{role}: ASR bị tắt",
             }
 
-        # ── Step 1: ASR Transcription Only (matching diarize_and_transcribe.py) ──
+        # ── Step 1: ASR Transcription Only ──
+        self.ensure_stage("asr")
         t_asr_start = time.perf_counter()
         candidates: List[Dict[str, Any]] = []
         filtered_vi = 0
@@ -798,7 +982,10 @@ class SpeakingPipeline:
                     for t in teacher_sentences:
                         t_s = float(t.get("start_sec", 0.0))
                         t_e = float(t.get("end_sec", 0.0))
-                        if min(end_t, t_e) - max(start_t, t_s) > max_cue:
+                        overlap = min(end_t, t_e) - max(start_t, t_s)
+                        if overlap > max_cue:
+                            if overlap <= 1.15 and _is_pure_backchannel(t.get("transcript", "")):
+                                continue
                             return True
                     return False
                 return _has_intervening_other_speaker_turn(
@@ -832,16 +1019,32 @@ class SpeakingPipeline:
                     nxt = candidates[i + 1]
                     gap = float(nxt["start_sec"]) - float(curr["end_sec"])
 
-                    other_spoke_full_turn = _has_intervening_teacher(curr["end_sec"], nxt["start_sec"], max_cue=0.3)
+                    curr_txt = (curr.get("transcript") or "").strip()
+                    nxt_txt = (nxt.get("transcript") or "").strip()
+                    other_spoke_full_turn = _has_intervening_teacher(curr["end_sec"], nxt["start_sec"], max_cue=0.12)
 
-                    # Case A: Acoustic continuity (short pause <= 2.5s, no intervening teacher turn)
-                    acoustic_merge = (0 <= gap <= 2.5) and not other_spoke_full_turn
+                    if curr_txt.rstrip().endswith("?"):
+                        break
+
+                    both_independent_clauses = (
+                        _has_finite_verb(curr_txt)
+                        and not _is_incomplete_turn(curr_txt)
+                        and _has_finite_verb(nxt_txt)
+                        and not _is_dependent_fragment(nxt_txt)
+                    )
+
+                    # Case A: Acoustic continuity (short pause <= 2.5s, no intervening teacher turn, not two independent clauses separated > 0.6s)
+                    acoustic_merge = (
+                        (0 <= gap <= 2.5)
+                        and not other_spoke_full_turn
+                        and not (both_independent_clauses and gap > 0.6)
+                    )
 
                     # Case B: Syntactic incompleteness across a brief teacher scaffolding cue
                     syntactic_merge = (
                         (0 <= gap <= 3.0)
                         and not _intervening_is_new_question(curr["end_sec"], nxt["start_sec"])
-                        and (_is_incomplete_turn(curr.get("transcript", "")) or _is_dependent_fragment(nxt.get("transcript", "")))
+                        and (_is_incomplete_turn(curr_txt) or _is_dependent_fragment(nxt_txt))
                     )
 
                     if not (acoustic_merge or syntactic_merge):
@@ -899,41 +1102,79 @@ class SpeakingPipeline:
 
         t_merge = time.perf_counter() - t_merge_start
 
-        # ── Step 3: Attach Preceding Teacher Prompt Context ──
-        if teacher_sentences and candidates:
-            for cand in candidates:
-                s_start = cand.get("start_sec", 0.0)
-                prec = [
-                    t for t in teacher_sentences
-                    if t.get("start_sec", 0) < s_start and t.get("end_sec", 0) <= s_start + 1.5
-                ]
-                if prec:
-                    cand["teacher_prompt"] = prec[-1].get("transcript", "")
-
-        # ── Step 4: ASR Error Correction BEFORE Acoustic Scoring (Single Pass!) ──
+        # ── Step 3: Unified Full-Dialogue ASR Error Correction (Teacher + Student timeline) ──
         t_asr_corr_start = time.perf_counter()
         if is_student and candidates and self.config.get("asr_correction", {}).get("enabled", True):
             try:
                 corrector = AsrErrorCorrector(enable_llm=True)
-                asr_inputs = [
-                    {
-                        "turn_id": idx,
-                        "raw_transcript": cand.get("transcript", ""),
-                        "transcript": cand.get("transcript", ""),
-                        "teacher_prompt": cand.get("teacher_prompt"),
-                    }
-                    for idx, cand in enumerate(candidates, start=1)
-                ]
-                corrected = corrector.correct_turns(asr_inputs)
-                for cand, corr in zip(candidates, corrected):
-                    new_tr = corr.get("transcript", "").strip()
-                    if new_tr:
-                        cand["transcript"] = new_tr
+                if teacher_sentences:
+                    timeline_entries: List[Dict[str, Any]] = []
+                    for idx_t, t_sent in enumerate(teacher_sentences):
+                        t_txt = (t_sent.get("transcript") or "").strip()
+                        if t_txt:
+                            timeline_entries.append({
+                                "kind": "teacher",
+                                "orig_idx": idx_t,
+                                "start_sec": float(t_sent.get("start_sec", 0.0)),
+                                "role": "teacher",
+                                "raw_transcript": t_txt,
+                                "transcript": t_txt,
+                            })
+                    for idx_s, cand in enumerate(candidates):
+                        s_txt = (cand.get("transcript") or "").strip()
+                        if s_txt:
+                            timeline_entries.append({
+                                "kind": "student",
+                                "orig_idx": idx_s,
+                                "start_sec": float(cand.get("start_sec", 0.0)),
+                                "role": "student",
+                                "raw_transcript": s_txt,
+                                "transcript": s_txt,
+                            })
+                    timeline_entries.sort(
+                        key=lambda x: (x["start_sec"], 0 if x["kind"] == "teacher" else 1)
+                    )
+                    for pos, entry in enumerate(timeline_entries, start=1):
+                        entry["turn_id"] = pos
+                    corrected_timeline = corrector.correct_turns(timeline_entries)
+                    for item in corrected_timeline:
+                        new_tr = (item.get("transcript") or "").strip()
+                        if not new_tr:
+                            continue
+                        if item.get("kind") == "teacher":
+                            t_sent = teacher_sentences[item["orig_idx"]]
+                            if new_tr != (t_sent.get("transcript") or "").strip():
+                                t_sent["transcript"] = new_tr
+                                t_sent["words_detail"] = [
+                                    {"word": w, "status": "neutral"}
+                                    for w in new_tr.split()
+                                    if w.strip()
+                                ]
+                        elif item.get("kind") == "student":
+                            candidates[item["orig_idx"]]["transcript"] = new_tr
+                else:
+                    asr_inputs = [
+                        {
+                            "turn_id": idx,
+                            "raw_transcript": cand.get("transcript", ""),
+                            "transcript": cand.get("transcript", ""),
+                        }
+                        for idx, cand in enumerate(candidates, start=1)
+                    ]
+                    corrected = corrector.correct_turns(asr_inputs)
+                    for cand, corr in zip(candidates, corrected):
+                        new_tr = (corr.get("transcript") or "").strip()
+                        if new_tr:
+                            cand["transcript"] = new_tr
             except Exception as asr_corr_err:
                 print(f"[{role}] AsrErrorCorrector notice: {asr_corr_err}")
         t_asr_corr = time.perf_counter() - t_asr_corr_start
 
-        # ── Step 5 + 6 (Parallelized): Run DeepSeek v4.1 Flash LLM batch concurrently with GPU WavLM+L2-MDD ──
+        # ── Step 4: Attach Cleaned Preceding Teacher Prompt Context ──
+        if is_student:
+            _attach_teacher_prompts(candidates, teacher_sentences)
+
+        # ── Step 5 + 6 (Parallelized): Run DeepSeek V4.1 Flash (deepseek-flash) LLM batch concurrently with GPU WavLM+L2-MDD ──
         elig_cfg = self.config.get("eligibility") or {}
         llm_future = None
         llm_pool = None
@@ -954,11 +1195,13 @@ class SpeakingPipeline:
             if eligible_for_llm:
                 try:
                     from infer.hybrid_nlp_scorer import call_single_llm_assessment
+                    nlp_timeout = int((self.config.get("nlp_scoring") or {}).get("llm_timeout_sec", 60))
                     llm_pool = ThreadPoolExecutor(max_workers=1)
-                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm)
+                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm, timeout=nlp_timeout)
                 except Exception as llm_spawn_err:
                     print(f"[{role}] Parallel LLM spawn notice: {llm_spawn_err}", flush=True)
 
+        self.ensure_stage("score")
         t_gpu_start = time.perf_counter()
         sentences: List[Dict[str, Any]] = []
         for cand in candidates:
@@ -1144,6 +1387,11 @@ class SpeakingPipeline:
                 f"[Perf][Conversation] Diarize={t_diar:.2f}s | Teacher={t_teach:.2f}s | Student={t_stud:.2f}s | Total={t_conv_total:.2f}s",
                 flush=True,
             )
+            teacher["transcript"] = "\n".join(
+                (s.get("transcript") or "").strip()
+                for s in teacher.get("sentences", [])
+                if (s.get("transcript") or "").strip()
+            )
             dialogue = _build_dialogue(teacher.get("sentences", []), student.get("sentences", []))
 
             overall_tf = PronunciationScorer.generate_transformer_feedback(
@@ -1234,6 +1482,7 @@ class SpeakingPipeline:
             clean_ref = reference_text.strip()
             print(f"[{role}] Read Aloud Mode: Bỏ qua Whisper ASR, sử dụng trực tiếp văn bản đề bài làm target text: {clean_ref[:60]}...", flush=True)
             try:
+                self.ensure_stage("score")
                 track = self.assess_track(
                     audio,
                     clean_ref,
@@ -1321,6 +1570,7 @@ class SpeakingPipeline:
         candidates: List[Dict[str, Any]] = []
         filtered_vi = 0
         if use_asr:
+            self.ensure_stage("asr")
             for seg in segments:
                 try:
                     meta = transcribe_audio_with_meta(
@@ -1445,7 +1695,7 @@ class SpeakingPipeline:
                 print(f"[{role}] AsrErrorCorrector practice notice: {asr_corr_err}")
         t_asr_corr = time.perf_counter() - t_asr_corr_start
 
-        # ── Step 4 + 5 (Parallelized): Overlap DeepSeek v4.1 Flash LLM batch with GPU WavLM+L2-MDD ──
+        # ── Step 4 + 5 (Parallelized): Overlap DeepSeek V4.1 Flash (deepseek-flash) LLM batch with GPU WavLM+L2-MDD ──
         elig_cfg = self.config.get("eligibility") or {}
         llm_future = None
         llm_pool = None
@@ -1466,11 +1716,13 @@ class SpeakingPipeline:
             if eligible_for_llm:
                 try:
                     from infer.hybrid_nlp_scorer import call_single_llm_assessment
+                    nlp_timeout = int((self.config.get("nlp_scoring") or {}).get("llm_timeout_sec", 60))
                     llm_pool = ThreadPoolExecutor(max_workers=1)
-                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm)
+                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm, timeout=nlp_timeout)
                 except Exception as llm_spawn_err:
                     print(f"[{role}] Practice parallel LLM spawn notice: {llm_spawn_err}", flush=True)
 
+        self.ensure_stage("score")
         t_gpu_start = time.perf_counter()
         sentences: List[Dict[str, Any]] = []
         for cand in candidates:

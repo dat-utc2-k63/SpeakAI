@@ -2,8 +2,8 @@ import { getAccessToken, getPublicRuntimeConfig } from './auth';
 import { APP_CONFIG } from './supabase';
 import type { AiEvalResult, DialogueTurn, PronunciationScores } from './types';
 
-export const DEFAULT_LLM_ENDPOINT = APP_CONFIG.DEFAULT_LLM_ENDPOINT || 'https://revidapi.com/v1/chat/completions';
-export const DEFAULT_LLM_MODEL = APP_CONFIG.DEFAULT_LLM_MODEL || 'deepseek-v4.1-flash';
+export const DEFAULT_LLM_ENDPOINT = APP_CONFIG.DEFAULT_LLM_ENDPOINT || 'https://api.deepseek.com/chat/completions';
+export const DEFAULT_LLM_MODEL = APP_CONFIG.DEFAULT_LLM_MODEL || 'deepseek-flash';
 
 let cachedRuntimeUrls: {
   apiUrl: string;
@@ -74,7 +74,7 @@ interface CallAiProxyParams {
   gpuUrlFallback?: string;
 }
 
-async function callAiProxy({ action, messages, temperature = 0.2, gpuUrlFallback }: CallAiProxyParams) {
+async function callAiProxy({ action, messages, temperature = 0.0, gpuUrlFallback }: CallAiProxyParams) {
   const token = await getAccessToken();
   if (!token) {
     throw new Error('Chưa đăng nhập hoặc phiên làm việc đã hết hạn.');
@@ -145,18 +145,16 @@ async function callAiProxy({ action, messages, temperature = 0.2, gpuUrlFallback
 
 function buildExaminerSystemPrompt(taskType = ''): string {
   if (taskType === 'read_aloud') {
-    return `Giám khảo Speaking IELTS/TOEIC cho dạng Đọc to (Read Aloud). Điểm phát âm (PR) đã được hệ thống đo âm học, KHÔNG chấm lại điểm hay ngữ pháp.
-Chỉ trả về DUY NHẤT JSON:
-{"feedback_summary":"<1-2 câu tiếng Việt nhận xét ngắt nghỉ, trọng âm, ngữ điệu dựa trên bài đọc và điểm PR>"}`;
+    return `Giám khảo Read Aloud (PR đã đo sẵn, không chấm lại điểm/ngữ pháp). Trả JSON:
+{"feedback_summary":"<1-2 câu VI nhận xét ngắt nghỉ, trọng âm, ngữ điệu>"}`;
   }
 
-  return `Giám khảo IELTS Speaking (Band 1.0-9.0, bước 0.5). Điểm PR đã đo âm học (KHÔNG tính lại PR hay score_total).
-Chấm 3 tiêu chí ngôn ngữ & trả về DUY NHẤT JSON:
-- fc (Fluency & Coherence): đúng trọng tâm/mạch lạc=7.0; mở rộng tự nhiên=7.5-8.5; ngắn/ngập ngừng=6.0-6.5; lạc đề<=3.0.
-- lr (Lexical Resource): phù hợp chủ đề=7.0; chọn lọc/B2-C1=7.5-8.5; cơ bản/lặp=6.0-6.5.
-- gra (Grammatical Range & Accuracy): câu phức đúng=8.5; câu đơn chuẩn=8.0; lấn cấn nhẹ=7.0-7.5; 1 lỗi rõ=6.5; nhiều lỗi/cụt<=6.0.
-OUTPUT JSON:
-{"fc":<1.0-9.0>,"lr":<1.0-9.0>,"gra":<1.0-9.0>,"relevance_level":"too_short"|"irrelevant"|"partially_relevant"|"relevant"|"excellent","grammar_errors":[{"error_text":"...","fix":"...","explanation":"<ngắn gọn VI>"}],"feedback_summary":"<1-2 câu tiếng Việt>","better_expression":"<1 câu mẫu nâng cao>"}`;
+  return `Giám khảo IELTS Speaking (1.0-9.0, bước 0.5; PR đã đo sẵn, không tính score_total). Chấm theo Q và A:
+- fc: 7.5=mở rộng mạch lạc; 7.0=trả lời trực diện/đánh vần rõ; 6.5=ngập ngừng/lệch nhẹ; <=6.0=cụt không động từ/thiếu danh từ chính; <=3.0=lạc đề.
+- lr: 7.5-8.0=từ cụ thể/B2-C1; 7.0=từ vựng phù hợp; 6.0-6.5=lặp/tối giản/dùng tính từ thay danh từ.
+- gra: 8.5=câu phức chuẩn; 8.0=câu đơn/đánh vần chuẩn; 7.0-7.5=liệt kê/lấn cấn nhẹ; 6.5=1 lỗi rõ (thiếu a/an, -s); <=6.0=lỗi cấu trúc nặng/cụm cụt.
+grammar_errors: chỉ trích nguyên văn lỗi có thật trong A (không có lỗi -> []). Trả JSON:
+{"fc":<1.0-9.0>,"lr":<1.0-9.0>,"gra":<1.0-9.0>,"relevance_level":"too_short"|"irrelevant"|"partially_relevant"|"relevant"|"excellent","grammar_errors":[{"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"feedback_summary":"<1-2 câu VI>","better_expression":"<1 câu mẫu nâng cao>"}`;
 }
 
 export function getTaskSpecificRubric(taskType = ''): string {
@@ -373,7 +371,7 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
         { role: 'system', content: buildExaminerSystemPrompt(taskType) },
         { role: 'user', content: userMessageContent },
       ],
-      temperature: 0.2,
+      temperature: 0.0,
       gpuUrlFallback,
     });
 
@@ -476,15 +474,16 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
 }
 
 function buildDialogueExaminerSystemPrompt(hasBeIelts4: boolean): string {
+  const sharedRules = `CHỈ đánh giá lượt S (KHÔNG bắt lỗi T). turn_index khớp số dòng (1-based) của S; error_text trích nguyên văn từ S (không lỗi -> []).
+Trả JSON:`;
+
   if (hasBeIelts4) {
-    return `Giám khảo IELTS Speaking. Điểm 4 tiêu chí (PR/FC/LR/GRA) đã có sẵn — KHÔNG chấm lại điểm.
-Chỉ đánh giá Học viên (S), KHÔNG bắt lỗi Giáo viên (T). Trả về DUY NHẤT JSON:
-{"conversation_summary":"<2-3 câu tiếng Việt nhận xét điểm mạnh/yếu theo 4 tiêu chí IELTS>","grammar_errors":[{"turn_index":<số lượt S>,"error_text":"...","fix":"...","explanation":"<ngắn gọn VI>"}],"communication_tips":["<gợi ý 1>","<gợi ý 2>"],"better_dialogue_expressions":["<1 câu mẫu nâng cao>"]}`;
+    return `Giám khảo IELTS Speaking (điểm PR/FC/LR/GRA đã có sẵn, KHÔNG chấm lại). ${sharedRules}
+{"conversation_summary":"<2-3 câu VI theo 4 tiêu chí>","grammar_errors":[{"turn_index":<int>,"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"communication_tips":["<gợi ý VI 1>","<gợi ý VI 2>"],"better_dialogue_expressions":["<câu mẫu EN 1>","<câu mẫu EN 2>"]}`;
   }
 
-  return `Giám khảo IELTS Speaking (Band 1.0-9.0, bước 0.5). PR đã có sẵn. Chỉ đánh giá Học viên (S), KHÔNG bắt lỗi Giáo viên (T).
-Trả về DUY NHẤT JSON:
-{"fc":<1.0-9.0>,"lr":<1.0-9.0>,"gra":<1.0-9.0>,"conversation_summary":"<2-3 câu tiếng Việt>","grammar_errors":[{"turn_index":<số lượt S>,"error_text":"...","fix":"...","explanation":"<ngắn gọn VI>"}],"communication_tips":["<gợi ý 1>","<gợi ý 2>"],"better_dialogue_expressions":["<1 câu mẫu nâng cao>"]}`;
+  return `Giám khảo IELTS Speaking (1.0-9.0, bước 0.5; PR đã có sẵn, chấm FC/LR/GRA cho S). ${sharedRules}
+{"fc":<1.0-9.0>,"lr":<1.0-9.0>,"gra":<1.0-9.0>,"conversation_summary":"<2-3 câu VI theo 4 tiêu chí>","grammar_errors":[{"turn_index":<int>,"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"communication_tips":["<gợi ý VI 1>","<gợi ý VI 2>"],"better_dialogue_expressions":["<câu mẫu EN 1>","<câu mẫu EN 2>"]}`;
 }
 
 function fallbackConversationHeuristic({
@@ -628,7 +627,7 @@ export async function evaluateConversationWithAi({
         { role: 'system', content: buildDialogueExaminerSystemPrompt(hasBeIelts4) },
         { role: 'user', content: userPrompt },
       ],
-      temperature: 0.2,
+      temperature: 0.0,
       gpuUrlFallback,
     });
 

@@ -17,7 +17,6 @@ INCLUDE_FILES = [
     "backend_api.py",
     "configs/pronunciation.yaml",
     "data/audio_preprocess.py",
-    "data/audio_info.py",
     "data/cmudict.py",
     "data/silence_split.py",
     "models/__init__.py",
@@ -34,16 +33,11 @@ INCLUDE_FILES = [
     "infer/__init__.py",
     "infer/asr_error_correction.py",
     "infer/device_utils.py",
-    "infer/diarize_and_transcribe.py",
     "infer/hybrid_nlp_scorer.py",
     "infer/lang_id.py",
-    "infer/load_progress.py",
     "infer/pipeline.py",
     "infer/pronunciation.py",
-    "infer/score_cut_turns.py",
     "infer/transcribe.py",
-    "run_two_stage_pipeline.py",
-    "tests/all_students_ground_truth.json",
     "classroom_lang/__init__.py",
     "classroom_lang/analyzer.py",
     "classroom_lang/cli.py",
@@ -204,7 +198,7 @@ setup_cells.append(code_cell([
     "print('ALL SETUP COMPLETED!')"
 ]))
 
-setup_cells.append(md_cell(["---\n", "### Tải Whisper Large-v3-Turbo, WavLM & DeepFilterNet vào Kaggle"]))
+setup_cells.append(md_cell(["---\n", "### Tải Faster-Whisper Large-v3, WavLM & DeepFilterNet vào Kaggle"]))
 setup_cells.append(code_cell([
     "import os\n",
     "import torch\n",
@@ -214,7 +208,7 @@ setup_cells.append(code_cell([
     "os.environ['HF_HUB_CACHE'] = '/tmp/hf_cache'\n",
     "\n",
     "TARGET_DIR = '/kaggle/working/SpeakAI-Eval'\n",
-    "WHISPER_DIR = f'{TARGET_DIR}/pretrained_models/whisper-large-v3-turbo'\n",
+    "WHISPER_DIR = f'{TARGET_DIR}/pretrained_models/faster-whisper-large-v3'\n",
     "WAVLM_DIR = f'{TARGET_DIR}/pretrained_models/wavlm-large'\n",
     "\n",
     "def download_model(repo_id, local_dir, ignore_patterns):\n",
@@ -247,8 +241,8 @@ setup_cells.append(code_cell([
     "shutil.rmtree('/tmp/hf_cache', ignore_errors=True)\n",
     "shutil.rmtree('/root/.cache/huggingface', ignore_errors=True)\n",
     "\n",
-    "print('Downloading Whisper Large-v3-Turbo (openai/whisper-large-v3-turbo, offline caching)...')\n",
-    "download_model('openai/whisper-large-v3-turbo', WHISPER_DIR, ['*.h5', '*.ot', '*.msgpack', '*.onnx', '*.mlmodel', '*coreml*', '*.tflite', '*.pb', '*.ckpt'])\n",
+    "print('Downloading Faster-Whisper Large-v3 (Systran/faster-whisper-large-v3, offline caching)...')\n",
+    "download_model('Systran/faster-whisper-large-v3', WHISPER_DIR, ['*.h5', '*.ot', '*.msgpack', '*.onnx', '*.mlmodel', '*coreml*', '*.tflite', '*.pb', '*.ckpt'])\n",
     "\n",
     "print('Downloading WavLM model (offline caching)...')\n",
     "download_model('microsoft/wavlm-large', WAVLM_DIR, ['*.h5', '*.ot', '*.msgpack', '*.onnx', '*.mlmodel', '*coreml*', '*.tflite', '*.pb', '*.ckpt'])\n",
@@ -265,7 +259,8 @@ setup_cells.append(md_cell([
     "1. Ở notebook này (`SpeakAI-Kaggle-Setup.ipynb`), bấm nút **Save Version** (chọn **Save & Run All (Commit)**) -> Bấm **Save**.\n",
     "2. Khi quá trình commit hoàn thành, mở notebook **`SpeakAI-Kaggle-Run.ipynb`**.\n",
     "3. Ở cột bên phải (mục **Input**), bấm **+ Add Input** -> chọn tab **Notebook Outputs** (hoặc **Your Work**) -> chọn **`SpeakAI-Kaggle-Setup`**.\n",
-    "4. Toàn bộ model Whisper Large-v3-Turbo (1.6GB), WavLM (1.2GB) và mã nguồn sẽ xuất hiện trong `/kaggle/input/`, notebook Run sẽ nạp offline trong **3 - 5 giây**!\n"
+    "4. Thêm **Kaggle Secrets** (`LLM_API_KEY` hoặc `DEEPSEEK_API_KEY` cho DeepSeek chính chủ) trong menu **Add-ons -> Secrets**.\n",
+    "5. Toàn bộ model Faster-Whisper Large-v3, WavLM và mã nguồn sẽ xuất hiện trong `/kaggle/input/`, notebook Run sẽ nạp offline trong **3 - 5 giây**!\n"
 ]))
 
 # =============================================================================
@@ -276,14 +271,14 @@ run_cells.append(md_cell([
     "# SpeakAI-Eval — Inference (Run Only)\n",
     "\n",
     "Notebook này chạy toàn bộ hệ thống đánh giá phát âm và hội thoại IELTS Speaking AI trên Kaggle (GPU NVIDIA T4 x 2 hoặc P100):\n",
-    "- **ASR Engine**: `Whisper Large-v3-Turbo` (`openai/whisper-large-v3-turbo`, Beam Search 5, Dynamic Context Prompting + Word Timestamps)\n",
+    "- **ASR Engine**: `Faster-Whisper Large-v3` (`Systran/faster-whisper-large-v3`, CTranslate2 int8_float16/float16, Beam Search 5)\n",
     "- **Speaker Diarization**: `TwoSpeakerSplitter` (ERes2Net-Large In-Domain Clustering + Dual Reference Role Mapping + DeepFilterNet3)\n",
     "- **Pronunciation Scoring**: `SpeechOcean762` (WavLM-Large + Phoneme Graph Attention GAT)\n",
     "- **Phonological Error Diagnosis**: `L2-MDD` (WavLM-Large + CTC Forced Alignment theo chuẩn ASHA)\n",
-    "- **ASR Error Correction & Linguistic Scoring**: `deepseek-v4.1-flash` + `spaCy (en_core_web_sm)` + `LanguageTool` + `wordfreq`\n",
-    "- **Classroom Language Timeline**: `DeepFilterNet3 Denoise -> RmsVad Speech Gate -> Whisper Turbo Batched 1-Step Acoustic LID (EN / VI / Silence, Zero Hallucination)`\n",
+    "- **ASR Error Correction & Linguistic Scoring**: DeepSeek V4.1 Flash (`deepseek-flash` qua `api.deepseek.com`) + `spaCy (en_core_web_sm)` + `LanguageTool` + `wordfreq`\n",
+    "- **Classroom Language Timeline**: `DeepFilterNet3 Denoise -> RmsVad Speech Gate -> Faster-Whisper Batched 1-Step Acoustic LID (EN / VI / Silence, Zero Hallucination)`\n",
     "\n",
-    "Mã nguồn, models và checkpoint được đọc trực tiếp từ Kaggle Dataset hoặc tải tự động.\n"
+    "Mã nguồn, models và checkpoint được đọc trực tiếp từ Kaggle Dataset hoặc tải tự động. Khóa API DeepSeek được nạp an toàn từ Kaggle Secrets (`LLM_API_KEY` / `DEEPSEEK_API_KEY`).\n"
 ]))
 
 run_cells.append(code_cell([
@@ -298,6 +293,7 @@ run_cells.append(code_cell([
     "os.environ['PATH'] = f\"/root/.cargo/bin:{os.environ.get('PATH', '')}\"\n",
     "pkgs = [\n",
     "    'torch>=2.1.0', 'torchaudio>=2.1.0', 'torch-geometric>=2.4.0',\n",
+    "    'faster-whisper>=1.1.0', 'ctranslate2>=4.5.0',\n",
     "    'peft>=0.7.0', 'pyyaml>=6.0.1',\n",
     "    'numpy>=1.24.0', 'scipy>=1.10.0', 'soundfile>=0.12.1', 'nltk>=3.8.1',\n",
     "    'python-dotenv>=1.0.0', 'deepfilternet', 'noisereduce>=3.0.0',\n",
@@ -321,14 +317,9 @@ run_cells.append(code_cell([
     "    subprocess.run('chmod +x /usr/local/bin/cloudflared', shell=True, check=True)\n",
 ]))
 
-from env_config import get_llm_api_key
-
-_KAGGLE_LLM_API_KEY = get_llm_api_key()
-
 run_cells.append(md_cell(["---\n", "## Khởi tạo Pipeline từ Kaggle Input"]))
 run_cells.append(code_cell([
     "import sys, os, types\n",
-    f"os.environ['LLM_API_KEY'] = {_KAGGLE_LLM_API_KEY!r}\n",
     "try:\n",
     "    import peft.import_utils\n",
     "    peft.import_utils.is_torchao_available = lambda: False\n",
@@ -354,10 +345,11 @@ run_cells.append(code_cell([
     "            if MODEL_DIR is None: MODEL_DIR = root\n",
     "        if 'infer' in dirs and 'speaker-diarize' in dirs:\n",
     "            if SOURCE_DIR is None: SOURCE_DIR = root\n",
-    "        if 'whisper-large-v3-turbo' in dirs:\n",
-    "            w_cand = os.path.join(root, 'whisper-large-v3-turbo')\n",
-    "            if WHISPER_PATH is None and os.path.isdir(w_cand) and os.path.isfile(os.path.join(w_cand, 'config.json')):\n",
-    "                WHISPER_PATH = w_cand\n",
+    "        for w_dir_name in ('faster-whisper-large-v3', 'faster-whisper-large-v3-turbo'):\n",
+    "            if w_dir_name in dirs:\n",
+    "                w_cand = os.path.join(root, w_dir_name)\n",
+    "                if WHISPER_PATH is None and os.path.isdir(w_cand) and os.path.isfile(os.path.join(w_cand, 'model.bin')) and os.path.isfile(os.path.join(w_cand, 'config.json')):\n",
+    "                    WHISPER_PATH = w_cand\n",
     "        if 'pronunciation.pt' in files:\n",
     "            if PRONUNCIATION_PATH is None: PRONUNCIATION_PATH = os.path.join(root, 'pronunciation.pt')\n",
     "        if 'best_model.pt' in files and 'l2_mdd' not in root.lower():\n",
@@ -379,12 +371,19 @@ run_cells.append(code_cell([
     "else:\n",
     "    print('⚠️ Không tìm thấy l2_mdd_best.pt — chỉ dùng pronunciation model')\n",
     "if WHISPER_PATH:\n",
-    "    print(f'✅ Tìm thấy Whisper Large-v3-Turbo offline tại: {WHISPER_PATH}')\n",
+    "    print(f'✅ Tìm thấy Faster-Whisper offline tại: {WHISPER_PATH}')\n",
     "else:\n",
-    "    print('ℹ️ Không thấy Whisper Large-v3-Turbo offline — sẽ tự tải openai/whisper-large-v3-turbo (~1.6GB) qua hf-transfer.')\n",
+    "    print('ℹ️ Không thấy Faster-Whisper offline — sẽ tự tải Systran/faster-whisper-large-v3 qua hf-transfer.')\n",
     "sys.path.insert(0, SOURCE_DIR)\n",
     "sys.path.insert(0, f'{SOURCE_DIR}/speaker-diarize')\n",
     "os.chdir(SOURCE_DIR)\n",
+    "\n",
+    "# Nạp LLM_API_KEY / DEEPSEEK_API_KEY từ Kaggle Secrets vào môi trường runtime\n",
+    "import env_config\n",
+    "_rt_llm_key = env_config.get_llm_api_key()\n",
+    "if _rt_llm_key:\n",
+    "    os.environ['LLM_API_KEY'] = _rt_llm_key\n",
+    "print(f'DeepSeek endpoint: {env_config.DEFAULT_LLM_ENDPOINT} | model: {env_config.DEFAULT_LLM_MODEL} | key_loaded: {bool(_rt_llm_key)}')\n",
     "\n",
     "# Lưu cache HuggingFace vào /kaggle/working (ổn định & có quyền ghi)\n",
     "os.environ['HF_HOME'] = '/kaggle/working/hf_cache'\n",
@@ -405,8 +404,8 @@ run_cells.append(code_cell([
     "print(f'Writing runtime config (GPUs detected: {num_gpus}, asr={asr_dev}, score={score_dev})...')\n",
     "with open(f'{SOURCE_DIR}/configs/pronunciation.yaml', 'r', encoding='utf-8') as f:\n",
     "    cfg = yaml.safe_load(f)\n",
-    "whisper_name = WHISPER_PATH if WHISPER_PATH else cfg.get('asr', {}).get('model_name', 'openai/whisper-large-v3-turbo')\n",
-    "cfg['asr']['engine'] = 'whisper'\n",
+    "whisper_name = WHISPER_PATH if WHISPER_PATH else cfg.get('asr', {}).get('model_name', 'large-v3')\n",
+    "cfg['asr']['engine'] = 'faster-whisper'\n",
     "cfg['asr']['model_name'] = whisper_name\n",
     "cfg['asr']['device'] = asr_dev\n",
     "cfg['inference']['device'] = score_dev\n",
@@ -422,7 +421,7 @@ run_cells.append(code_cell([
     "\n",
     "if num_gpus >= 2:\n",
     "    print('=== KHỞI TẠO PIPELINE PARALLELISM TRÊN 2 GPU (NVIDIA T4 x 2) ===')\n",
-    "    print(f'  GPU 0 ({asr_dev}): Whisper Large-v3-Turbo + TwoSpeakerSplitter (ERes2Net + DFN3) + Registration Embedder')\n",
+    "    print(f'  GPU 0 ({asr_dev}): Faster-Whisper Large-v3 + TwoSpeakerSplitter (ERes2Net + DFN3) + Registration Embedder')\n",
     "    print(f'  GPU 1 ({score_dev}): SpeechOcean762 (WavLM-large + GAT) + L2-MDD (WavLM-large + CTC)')\n",
     "elif num_gpus == 1:\n",
     "    print(f'=== KHỞI TẠO PIPELINE TRÊN 1 GPU ({asr_dev}) ===')\n",
@@ -488,13 +487,13 @@ run_cells.append(md_cell([
 run_cells.append(code_cell([
     "# Khởi chạy Cloudflare Tunnel & FastAPI Server (Không cần key Supabase)\n",
     "import os\n",
-    f"os.environ['LLM_API_KEY'] = {_KAGGLE_LLM_API_KEY!r}\n",
-    "\n",
     "import env_config\n",
     "import backend_api\n",
     "import builtins\n",
     "\n",
     "_llm_key = env_config.get_llm_api_key()\n",
+    "if _llm_key:\n",
+    "    os.environ['LLM_API_KEY'] = _llm_key\n",
     "try:\n",
     "    import spacy\n",
     "    spacy.load('en_core_web_sm')\n",

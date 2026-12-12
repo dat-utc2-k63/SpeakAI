@@ -88,12 +88,12 @@ class SinusoidalPositionalEncoding(nn.Module):
 
     def _grow_pe(self, seq_len: int) -> None:
         dim = self.pe.size(-1)
-        pe = torch.zeros(seq_len, dim, device=self.pe.device, dtype=self.pe.dtype)
-        position = torch.arange(0, seq_len, dtype=torch.float, device=self.pe.device).unsqueeze(1)
+        pe = torch.zeros(seq_len, dim, device=self.pe.device, dtype=torch.float32)
+        position = torch.arange(0, seq_len, dtype=torch.float32, device=self.pe.device).unsqueeze(1)
         div_term = torch.exp(
-            torch.arange(0, dim, 2, dtype=torch.float, device=self.pe.device)
+            torch.arange(0, dim, 2, dtype=torch.float32, device=self.pe.device)
             * (-math.log(10000.0) / dim)
         )
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
-        self.pe = pe.unsqueeze(0)
+        self.pe = pe.to(dtype=self.pe.dtype).unsqueeze(0)

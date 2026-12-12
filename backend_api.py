@@ -445,7 +445,7 @@ _gpu_queue_count = 0
 
 
 def _resolve_classroom_analyzer():
-    """Build or reuse diarization-free ClassroomLanguageAnalyzer sharing Whisper Large-v3-Turbo."""
+    """Build or reuse diarization-free ClassroomLanguageAnalyzer sharing faster-whisper Large-v3."""
     custom = _get_global("classroom_analyzer")
     if custom is not None:
         return custom
@@ -457,12 +457,8 @@ def _resolve_classroom_analyzer():
     transcriber = transcribe_mod._transcriber
     if transcriber is None or not isinstance(transcriber, transcribe_mod.WhisperTranscriber):
         base_asr = dict(getattr(pipe, "_asr_cfg", None) or {})
-        base_asr["engine"] = "whisper"
-        base_asr["model_name"] = (
-            base_asr.get("model_name")
-            if base_asr.get("model_name") and "whisper" in str(base_asr.get("model_name")).lower()
-            else "openai/whisper-large-v3-turbo"
-        )
+        base_asr["engine"] = "faster-whisper"
+        base_asr["model_name"] = base_asr.get("model_name") or "large-v3"
         base_asr["language"] = "auto"
         base_asr["allowed_languages"] = ["en", "vi"]
         transcriber = transcribe_mod.WhisperTranscriber(
@@ -470,6 +466,7 @@ def _resolve_classroom_analyzer():
             language="auto",
             device=base_asr.get("device"),
             torch_dtype=base_asr.get("torch_dtype", "float16"),
+            compute_type=base_asr.get("compute_type", "auto"),
             asr_config=base_asr,
             allowed_languages=["en", "vi"],
         )
@@ -1053,13 +1050,12 @@ async def ai_eval_proxy_api(request: Request, user: dict = Depends(require_activ
                 headers={
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {test_key}",
-                    "x-api-key": test_key,
                 },
                 json={
                     "model": test_model,
                     "messages": [{"role": "user", "content": 'Ping test. Reply with "OK".'}],
                     "max_tokens": 16,
-                    "enable_thinking": False,
+                    "thinking": {"type": "disabled"},
                 },
                 timeout=20,
             )
@@ -1089,11 +1085,22 @@ async def ai_eval_proxy_api(request: Request, user: dict = Depends(require_activ
             return JSONResponse({"success": False, "error": "Cấu trúc message không hợp lệ."}, status_code=400)
         safe_messages.append({"role": msg["role"], "content": msg["content"]})
 
+    raw_temp = (body or {}).get("temperature", 0.0)
     try:
-        temp_val = float((body or {}).get("temperature", 0.2))
+        temp_val = 0.0 if raw_temp is None else float(raw_temp)
     except (TypeError, ValueError):
-        temp_val = 0.2
+        temp_val = 0.0
     temp_val = max(0.0, min(1.0, temp_val))
+
+    payload: dict = {
+        "model": model,
+        "messages": safe_messages,
+        "temperature": temp_val,
+        "max_tokens": 1024,
+        "thinking": {"type": "disabled"},
+    }
+    if (body or {}).get("response_format") != "text":
+        payload["response_format"] = {"type": "json_object"}
 
     try:
         upstream_resp = requests.post(
@@ -1101,15 +1108,8 @@ async def ai_eval_proxy_api(request: Request, user: dict = Depends(require_activ
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {stored_key}",
-                "x-api-key": stored_key,
             },
-            json={
-                "model": model,
-                "messages": safe_messages,
-                "temperature": temp_val,
-                "max_tokens": 2048,
-                "enable_thinking": False,
-            },
+            json=payload,
             timeout=45,
         )
         if not upstream_resp.ok:
