@@ -204,6 +204,42 @@ class DeepSeekMigrationTests(unittest.TestCase):
             total_turns += len(st["turns"])
         self.assertEqual(total_turns, 60)
 
+    def test_start_cloudflare_tunnel_http2_and_fallback(self):
+        import io
+        import backend_api
+
+        calls: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, lines: list[str], returncode: int | None = None):
+                self.stdout = io.StringIO("".join(lines))
+                self._returncode = returncode
+
+            def poll(self):
+                return self._returncode
+
+            def terminate(self):
+                self._returncode = -15
+
+            def wait(self, timeout=None):
+                return self._returncode
+
+        def fake_popen(cmd, **kwargs):
+            calls.append(list(cmd))
+            if "--protocol" in cmd:
+                return _FakeProc(["ERR failed to dial quic/http2\n"], returncode=1)
+            return _FakeProc(["INF +-----------------------------------+\n", "INF | https://demo-tunnel-123.trycloudflare.com |\n"])
+
+        with patch.object(backend_api, "_resolve_cloudflared_bin", return_value="cloudflared"), \
+             patch.object(backend_api.subprocess, "Popen", side_effect=fake_popen):
+            url = backend_api.start_cloudflare_tunnel(port=8000, timeout_sec=1.0)
+
+        self.assertEqual(url, "https://demo-tunnel-123.trycloudflare.com")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--protocol", calls[0])
+        self.assertIn("http2", calls[0])
+        self.assertNotIn("--protocol", calls[1])
+
 
 if __name__ == "__main__":
     unittest.main()

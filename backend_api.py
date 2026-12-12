@@ -65,10 +65,68 @@ MAX_TASK_HISTORY = 100
 
 
 # ── Cloudflare Tunnel ──────────────────────────────────────────────────
-def start_cloudflare_tunnel(port: int = 8000, timeout_sec: float = 35.0) -> Optional[str]:
-    """Start a Cloudflare Quick Tunnel, return the public URL, and drain stdout."""
-    print("Starting Cloudflare Quick Tunnel...")
-    cmd = ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}"]
+def _safe_print(msg: str) -> None:
+    """Print without failing on non-UTF-8 consoles (e.g. Windows cp1252)."""
+    try:
+        print(msg)
+    except UnicodeEncodeError:
+        import sys
+
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(msg.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
+def _resolve_cloudflared_bin() -> Optional[str]:
+    """Locate cloudflared binary, auto-downloading on POSIX if missing."""
+    candidates = [
+        shutil.which("cloudflared"),
+        "/usr/local/bin/cloudflared",
+        "/usr/bin/cloudflared",
+        "/tmp/cloudflared",
+        str(Path(__file__).resolve().parent / "cloudflared.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\cloudflared\cloudflared.exe"),
+        os.path.expandvars(r"%ProgramFiles%\cloudflared\cloudflared.exe"),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return str(candidate)
+
+    if os.name == "posix":
+        import platform
+
+        arch = "arm64" if platform.machine().lower() in ("aarch64", "arm64") else "amd64"
+        dl_url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch}"
+        _safe_print(f"⏳ cloudflared chưa có sẵn — đang tải ({arch})...")
+        for target in ("/usr/local/bin/cloudflared", "/tmp/cloudflared"):
+            try:
+                resp = requests.get(dl_url, stream=True, timeout=25)
+                resp.raise_for_status()
+                with open(target, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+                os.chmod(target, 0o755)
+                return target
+            except PermissionError:
+                continue
+            except Exception as exc:
+                _safe_print(f"❌ Không tải được cloudflared (kiểm tra Internet = ON trong Kaggle Settings): {exc}")
+                return None
+    else:
+        _safe_print("❌ Không tìm thấy cloudflared. Trên Windows, cài bằng: winget install Cloudflare.cloudflared")
+    return None
+
+
+def _launch_cloudflared_once(
+    binary: str,
+    port: int,
+    extra_args: list[str],
+    timeout_sec: float,
+) -> tuple[Optional[str], list[str]]:
+    """Run one cloudflared Quick Tunnel attempt and return (url, recent_logs)."""
+    from collections import deque
+
+    cmd = [binary, "tunnel", *extra_args, "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
     try:
         process = subprocess.Popen(
             cmd,
@@ -77,11 +135,11 @@ def start_cloudflare_tunnel(port: int = 8000, timeout_sec: float = 35.0) -> Opti
             text=True,
             bufsize=1,
         )
-    except FileNotFoundError:
-        print("❌ cloudflared not found. Skipping tunnel.")
-        return None
+    except OSError as exc:
+        return None, [f"Failed to launch {' '.join(cmd)}: {exc}"]
 
     url_holder: list[str] = []
+    recent_logs: deque[str] = deque(maxlen=15)
     found_event = threading.Event()
 
     def _reader() -> None:
@@ -94,6 +152,9 @@ def start_cloudflare_tunnel(port: int = 8000, timeout_sec: float = 35.0) -> Opti
                 line = stream.readline()
                 if not line:
                     break
+                stripped = line.strip()
+                if stripped:
+                    recent_logs.append(stripped)
                 if not url_holder:
                     match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
                     if match:
@@ -116,9 +177,36 @@ def start_cloudflare_tunnel(port: int = 8000, timeout_sec: float = 35.0) -> Opti
     if url is None and process.poll() is None:
         try:
             process.terminate()
+            process.wait(timeout=3)
         except Exception:
             pass
-    return url
+    return url, list(recent_logs)
+
+
+def start_cloudflare_tunnel(port: int = 8000, timeout_sec: float = 45.0) -> Optional[str]:
+    """Start a Cloudflare Quick Tunnel, return the public URL, and drain stdout."""
+    binary = _resolve_cloudflared_bin()
+    if not binary:
+        return None
+
+    print("Starting Cloudflare Quick Tunnel...")
+    attempts = [
+        ("http2", ["--protocol", "http2"], timeout_sec),
+        ("auto", [], min(timeout_sec, 25.0)),
+    ]
+    last_logs: list[str] = []
+    for label, extra_args, wait_sec in attempts:
+        url, logs = _launch_cloudflared_once(binary, port, extra_args, wait_sec)
+        if url:
+            return url
+        last_logs = logs
+        _safe_print(f"⚠️ Cloudflare tunnel ({label}) did not return a trycloudflare.com URL within {wait_sec:.0f}s.")
+
+    if last_logs:
+        _safe_print("📋 cloudflared recent logs:")
+        for line in last_logs[-10:]:
+            _safe_print(f"   {line}")
+    return None
 
 
 def _update_supabase_url(public_url: str) -> None:
@@ -1164,20 +1252,6 @@ def health_check():
 if __name__ == "__main__":
     import asyncio
 
-    PUBLIC_URL = start_cloudflare_tunnel(8000)
-    if PUBLIC_URL:
-        _sb_u, _sb_k = get_supabase_service_config()
-        if not _sb_k:
-            _sb_u, _sb_k = get_supabase_config()
-        if _sb_u and _sb_k:
-            _update_supabase_url(PUBLIC_URL)
-        print("\n" + "=" * 80)
-        print(f"🚀 API IS LIVE AT: {PUBLIC_URL}")
-        print("👉 Hãy sao chép URL trên và dán vào: Trang Quản trị (Admin) > Cài đặt hệ thống > Kết nối GPU")
-        print("=" * 80 + "\n")
-    else:
-        print("⚠️ Running without Cloudflare tunnel (localhost only)")
-
     is_in_notebook = False
     try:
         loop = asyncio.get_running_loop()
@@ -1186,14 +1260,31 @@ if __name__ == "__main__":
     except RuntimeError:
         is_in_notebook = False
 
+    def _announce_tunnel(url: Optional[str]) -> None:
+        if url:
+            _sb_u, _sb_k = get_supabase_service_config()
+            if not _sb_k:
+                _sb_u, _sb_k = get_supabase_config()
+            if _sb_u and _sb_k:
+                _update_supabase_url(url)
+            _safe_print("\n" + "=" * 80)
+            _safe_print(f"🚀 API IS LIVE AT: {url}")
+            _safe_print("👉 Hãy sao chép URL trên và dán vào: Trang Quản trị (Admin) > Cài đặt hệ thống > Kết nối GPU")
+            _safe_print("=" * 80 + "\n")
+        else:
+            _safe_print("⚠️ Running without Cloudflare tunnel (localhost only)")
+            _safe_print("👉 Web Vercel không thể kết nối tới localhost! Kiểm tra Internet = ON (Kaggle) hoặc log cloudflared ở trên.")
+
     if is_in_notebook:
-        print("⚡ Phát hiện môi trường Jupyter / Kaggle (active event loop).")
-        print(f"🚀 Đang khởi chạy Uvicorn trong background thread trên cổng 8000 (Public: {PUBLIC_URL})...")
+        _safe_print("⚡ Phát hiện môi trường Jupyter / Kaggle (active event loop).")
         config = uvicorn.Config(app=app, host="0.0.0.0", port=8000, log_level="info")
         server = uvicorn.Server(config)
         server_thread = threading.Thread(target=server.run, daemon=True)
         server_thread.start()
-        print("✅ FastAPI Server đang chạy! Nhấn nút Stop / Interrupt cell để dừng.")
+        time.sleep(1.5)
+        PUBLIC_URL = start_cloudflare_tunnel(8000)
+        _announce_tunnel(PUBLIC_URL)
+        _safe_print(f"🚀 FastAPI Server đang chạy trên cổng 8000 (Public: {PUBLIC_URL})! Nhấn nút Stop / Interrupt cell để dừng.")
         try:
             while server_thread.is_alive():
                 time.sleep(1)
@@ -1202,4 +1293,6 @@ if __name__ == "__main__":
             server.should_exit = True
             server_thread.join(timeout=5)
     else:
+        PUBLIC_URL = start_cloudflare_tunnel(8000)
+        _announce_tunnel(PUBLIC_URL)
         uvicorn.run(app, host="0.0.0.0", port=8000)
