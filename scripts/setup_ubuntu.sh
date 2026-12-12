@@ -54,19 +54,8 @@ echo "  -> Node: $(node -v) | npm: $(npm -v) | Python: $(python3 --version)"
 # ── 2. Prepare .env & Persistent Directories ──────────────────────────────────
 echo "[2/7] Chuẩn bị file .env và thư mục media/logs..."
 if [[ ! -f "$ROOT_DIR/.env" ]]; then
-  cp "$ROOT_DIR/.env.example" "$ROOT_DIR/.env"
-  if command -v openssl >/dev/null 2>&1; then
-    RAND_JWT="$(openssl rand -hex 32)"
-    python3 -c '
-from pathlib import Path
-import sys
-p, val = Path(sys.argv[1]), sys.argv[2]
-txt = p.read_text(encoding="utf-8")
-txt = txt.replace("CHANGE_ME_STRONG_RANDOM_JWT_SECRET_AT_LEAST_32_CHARS", val)
-p.write_text(txt, encoding="utf-8")
-' "$ROOT_DIR/.env" "$RAND_JWT"
-  fi
-  echo "  -> Đã tạo $ROOT_DIR/.env từ .env.example (hãy kiểm tra lại LLM_API_KEY & mật khẩu)."
+  echo "[ERROR] Không tìm thấy $ROOT_DIR/.env. Vui lòng tạo file .env trước khi chạy setup_ubuntu.sh." >&2
+  exit 1
 fi
 
 # shellcheck disable=SC1091
