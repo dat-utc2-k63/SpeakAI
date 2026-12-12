@@ -240,6 +240,89 @@ class DeepSeekMigrationTests(unittest.TestCase):
         self.assertIn("http2", calls[0])
         self.assertNotIn("--protocol", calls[1])
 
+    def test_preload_linux_cuda_libs_safe_on_current_os(self):
+        from infer.transcribe import _preload_linux_cuda_libs
+
+        res = _preload_linux_cuda_libs()
+        self.assertIsInstance(res, list)
+        if not sys.platform.startswith("linux"):
+            self.assertEqual(res, [])
+
+    def test_whisper_transcriber_filters_kwargs_and_falls_back_to_cpu(self):
+        import numpy as np
+        import torch
+        from types import SimpleNamespace
+        from infer.transcribe import WhisperTranscriber
+
+        inst = WhisperTranscriber.__new__(WhisperTranscriber)
+        inst.model_name = "large-v3"
+        inst.language = "en"
+        inst._explicit_auto = False
+        inst.allowed_languages = ("en",)
+        inst.max_new_tokens = 440
+        inst.beam_size = 5
+        inst.patience = 1.0
+        inst._cpu_threads = 0
+        inst.compute_type = "float16"
+        inst._cuda_compute_type = "float16"
+        inst.device = torch.device("cuda:0")
+        inst._cuda_device = torch.device("cuda:0")
+        inst._cuda_failed = False
+        inst._retried_linux_preload = True  # skip preload retry to test immediate CPU fallback
+        inst._ct2_lock = MagicMock()
+        inst._ct2_lock.__enter__ = MagicMock(return_value=None)
+        inst._ct2_lock.__exit__ = MagicMock(return_value=False)
+        inst._transcribe_params = frozenset({"language", "task", "beam_size", "initial_prompt"})
+
+        captured_kwargs = []
+
+        class _CudaModel:
+            max_length = 448
+            model = None
+
+            def transcribe(self, wav_np, **kwargs):
+                captured_kwargs.append(dict(kwargs))
+                raise RuntimeError("Library libcudnn_ops.so.9 is not found or cannot be loaded")
+
+        class _CpuModel:
+            max_length = 448
+            model = None
+
+            def transcribe(self, wav_np, **kwargs):
+                captured_kwargs.append(dict(kwargs))
+                seg = SimpleNamespace(text="Hello world.", no_speech_prob=0.05, avg_logprob=-0.2)
+                info = SimpleNamespace(language="en")
+                return [seg], info
+
+        inst.model = _CudaModel()
+
+        def _fake_fallback(reason: str):
+            inst._cuda_failed = True
+            inst._cuda_device = None
+            inst.device = torch.device("cpu")
+            inst.compute_type = "int8"
+            inst.model = _CpuModel()
+            inst._transcribe_params = frozenset({"language", "task", "beam_size"})
+
+        with patch.object(inst, "_fallback_to_cpu", side_effect=_fake_fallback) as mock_fb:
+            text, used_lang = inst._run_ct2_transcribe(
+                np.zeros(1600, dtype=np.float32),
+                language="en",
+                prompt="Teacher says hi.",
+            )
+
+        self.assertEqual(text, "Hello world.")
+        self.assertEqual(used_lang, "en")
+        mock_fb.assert_called_once()
+        # Unknown kwargs like max_new_tokens/vad_filter should have been stripped on CUDA call
+        self.assertNotIn("max_new_tokens", captured_kwargs[0])
+        self.assertIn("initial_prompt", captured_kwargs[0])
+        # CPU params stripped initial_prompt cleanly
+        self.assertNotIn("initial_prompt", captured_kwargs[1])
+        # Calling .to("cuda:0") after CUDA failure must keep CPU device
+        inst.to("cuda:0")
+        self.assertEqual(inst.device.type, "cpu")
+
 
 if __name__ == "__main__":
     unittest.main()
