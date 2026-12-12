@@ -140,9 +140,19 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
 
     # General linguistic pattern checks for common learner errors (zero hardcoded word lists)
     has_doubled_verb = len(re.findall(r"\bis\b", clean_text, re.I)) >= 2 and not (has_subordinate_conjunction or num_subordinate >= 1)
-    has_sv_agreement_err = bool(re.search(r"\b(they|we|people|these|those)\s+(is|was)\b", clean_text, re.I))
+    has_spacy_plural_sv = False
+    if doc is not None:
+        toks = [tok for tok in doc if not tok.is_space and not tok.is_punct]
+        for idx_t in range(len(toks) - 1):
+            if toks[idx_t].tag_ in ("NNS", "NNPS") and toks[idx_t + 1].lower_ in ("is", "was"):
+                has_spacy_plural_sv = True
+                break
+    has_sv_agreement_err = (
+        has_spacy_plural_sv
+        or bool(re.search(r"\b(they|we|people|these|those)\s+(is|was)\b", clean_text, re.I))
+    )
     has_pron_disagree = bool(re.search(r"\b\w{3,}s\s+because\s+it\b", clean_text, re.I))
-    has_missing_head = bool(re.search(r"\bmy\s+favorite\s+is\b", clean_text, re.I))
+    has_missing_head = bool(re.search(r"\bmy\s+favou?rite\s+is\b", clean_text, re.I))
     has_missing_article = any(
         "determiner" in str(m.get("message", "")).lower() or "article" in str(m.get("message", "")).lower()
         for m in grammar_errors
@@ -156,7 +166,12 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
         base_gra = 6.5
     elif (has_subordinate_conjunction or num_subordinate >= 1) and num_words >= 5:
         # Complex sentence with subordinate clause (e.g. because it is bigger than...)
-        base_gra = 6.5 if has_pron_disagree else 8.5
+        if has_sv_agreement_err or has_pron_disagree:
+            base_gra = 6.0 if has_sv_agreement_err else 6.5
+        elif grammar_errors:
+            base_gra = 7.0
+        else:
+            base_gra = 8.5
     elif has_missing_head or has_sv_agreement_err:
         base_gra = 6.0
     elif has_missing_article or has_adj_obj or has_doubled_verb:
@@ -273,11 +288,11 @@ def call_single_llm_assessment(
     model: Optional[str] = None,
     api_key: Optional[str] = None,
     timeout: int = 90,
-) -> Dict[int, Dict[str, float]]:
+) -> Dict[int, Dict[str, Any]]:
     """
-    Evaluates FC (Coherence & Discourse), LR (Lexical Resource), and GRA (Grammatical Range & Accuracy)
-    for ALL turns in EXACTLY ONE compact LLM API call using deepseek-v4.1-flash.
-    Returns mapping: {turn_id: {"fc": float, "gra": float, "lr": float}}.
+    Evaluates scorability (substantive vs phatic/social/noise) plus FC, LR, and GRA
+    for ALL turns in EXACTLY ONE compact LLM API call using DeepSeek V4.1 Flash (deepseek-flash).
+    Returns mapping: {turn_id: {"scorable": bool, ...}}.
     """
     endpoint = (
         endpoint
@@ -312,16 +327,14 @@ def call_single_llm_assessment(
         return {}
 
     system_instruction = (
-        "You are an IELTS Speaking Examiner for young ESL learners.\n"
-        "Score each turn (i, q, a) on FC (coherence/flow), LR (vocabulary), GRA (grammar accuracy & range) in 0.5 steps (1.0-9.0).\n"
-        "- FC: coherent direct full-sentence answer or spelling=7.0; extended smooth=7.5; brief pause/self-repair=6.5; "
-        "bare 1-2 word elliptical fragment without verb, omitted head noun, or heavy filler/repetition=5.5-6.0.\n"
-        "- LR: appropriate everyday vocab or letter spelling=7.0; precise/specific less-common word=7.5-8.0; minimal/basic/repetitive/incomplete=6.0-6.5.\n"
-        "- GRA: accurate complex/subordinate clause (no errors)=8.5; accurate complete simple sentence or letter spelling=8.0; "
-        "valid multi-item listing OR minor awkwardness (bare adjective complement after 'favorite <noun> is <adj>', singular subject/verb with compound 'X and Y' complement, or clause restart with filler)=7.0-7.5; "
-        "single clear grammar error (missing article/determiner before singular countable noun, predicate adjective as verb object, incomplete fragment)=6.5; "
-        "severe/structural error (missing head noun in 'my favorite is X', S-V disagreement, plural-singular pronoun mismatch, missing article/plural on singular countable object inside a clause, or bare 1-2 word fragment without verb)=5.5-6.0.\n"
-        "Output ONLY a valid JSON array with no explanation: [{\"i\":1,\"fc\":7.0,\"lr\":7.0,\"gra\":8.0}]"
+        "IELTS Speaking examiner scoring ESL turns (0.5 steps, 1.0-9.0). Input: [{\"i\":1,\"q\":\"prompt\",\"a\":\"answer\"}].\n"
+        "1) Filter: set \"scorable\":false,\"skip_reason\":\"phatic\" ONLY for standalone greetings/closings/thanks/backchannels/noise leaks ('Hello.','Goodbye.','Thank you.','Nice.','Okay.','Mm-hmm.') not answering q. Keep ALL substantive answers scorable (short replies, 'Six people.','It's three.','D-U-C.','Food or fruit?').\n"
+        "2) Short-answer rule: closed factual prompts (including 'How old/How many/How do you spell/How about <topic>?') allow FC=7.0,GRA=8.0 for accurate short simple sentences; bare 1-2 word NP fragments stay <=6.0. Open prompts (Why/Describe/Opinion/Explain) lacking elaboration cap at <=6.5.\n"
+        "3) Rubric:\n"
+        "- FC: 7.5=elaborated/comparative or clarification question; 7.0=direct complete sentence/spelling/list/reason clause; 6.5=pause('...')/self-repair/short 'Because it's <adj>.'/minimal 'It's <num>.' count/undeveloped open reply/sibling-category slip; 6.0=bare NP fragment/omitted head noun/false-start+wrong category.\n"
+        "- LR: 7.5-8.0=specific/less-common vocab; 7.0=appropriate topic vocab/spelling/list; 6.5=awkward 'favorite <topic> is <adj>'/very short basic/undeveloped open reply/category slip; 6.0='My favorite is X'/minimal awkward+article error.\n"
+        "- GRA: 8.5=accurate complex/comparative clause; 8.0=accurate simple sentence (including valid zero-article mass/uncountable/color/proper/brand/plural complements, 'I like <color>.', or determiner+singular countable—do NOT downgrade these from 8.0 to 7.0) or spelling; 7.5=accurate list or modal/verb reason clause ('Because they can...'); 7.0=bare list/elliptical question/'Because it's <adj>.'/'My favorite <noun> is <non-color adj>.'; 6.5=missing a/an before ANY singular countable noun, missing -s after number, non-color adj as verb object ('I like <weather/descriptive adj>.'), 'It's <num>.', or undeveloped open fragment; 6.0=S-V error ('<plural> is'), plural-singular mismatch ('<plural>...it's'), omitted head noun ('My favorite/favourite is X'), bare NP fragment, or missing article inside multi-clause sentence.\n"
+        "Return JSON only (omit scorable on normal turns): {\"scores\":[{\"i\":1,\"fc\":7.0,\"lr\":7.0,\"gra\":8.0},{\"i\":2,\"scorable\":false,\"skip_reason\":\"phatic\"}]}"
     )
 
     prompt_user = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
@@ -338,9 +351,11 @@ def call_single_llm_assessment(
                     {"role": "user", "content": prompt_user},
                 ],
                 temperature=0.0,
-                max_tokens=4096,
+                max_tokens=1024,
                 timeout=max(30.0, float(timeout)),
                 stream=True,
+                response_format={"type": "json_object"},
+                thinking_type="disabled",
             )
             if raw_content is None:
                 print(f"[LLM Evaluator] HTTP {status_code}: {(err_text or '')[:150]}")
@@ -348,34 +363,75 @@ def call_single_llm_assessment(
 
             cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", raw_content.strip())
             cleaned = re.sub(r"\n?```$", "", cleaned).strip()
-            match = re.search(r"\[\s*\{.*\}\s*\]", cleaned, flags=re.DOTALL)
-            json_str = match.group(0) if match else cleaned
+
+            def _extract_scores_list(obj: Any) -> Optional[List[Dict[str, Any]]]:
+                if isinstance(obj, list):
+                    return [x for x in obj if isinstance(x, dict)]
+                if isinstance(obj, dict):
+                    for key in ("scores", "items", "turns", "results", "data"):
+                        val = obj.get(key)
+                        if isinstance(val, list):
+                            return [x for x in val if isinstance(x, dict)]
+                    for val in obj.values():
+                        if isinstance(val, list):
+                            return [x for x in val if isinstance(x, dict)]
+                return None
 
             parsed = None
             try:
-                parsed = json.loads(json_str)
+                parsed = _extract_scores_list(json.loads(cleaned))
             except Exception:
-                # Salvage complete JSON objects if response was partially truncated
+                obj_match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+                if obj_match:
+                    try:
+                        parsed = _extract_scores_list(json.loads(obj_match.group(0)))
+                    except Exception:
+                        parsed = None
+                if parsed is None:
+                    arr_match = re.search(r"\[\s*\{.*\}\s*\]", cleaned, flags=re.DOTALL)
+                    if arr_match:
+                        try:
+                            parsed = _extract_scores_list(json.loads(arr_match.group(0)))
+                        except Exception:
+                            parsed = None
+
+            if parsed is None:
+                # Salvage complete JSON score objects if response was partially truncated
                 objs = re.findall(r"\{[^{}]+\}", cleaned)
                 salvaged = []
                 for o in objs:
                     try:
-                        salvaged.append(json.loads(o))
+                        item = json.loads(o)
+                        if isinstance(item, dict) and ("i" in item or "id" in item):
+                            salvaged.append(item)
                     except Exception:
                         pass
                 if salvaged:
                     parsed = salvaged
 
-            out: Dict[int, Dict[str, float]] = {}
+            out: Dict[int, Dict[str, Any]] = {}
             if isinstance(parsed, list):
                 for row in parsed:
                     idx = row.get("i", row.get("id"))
                     if idx is not None:
-                        out[int(idx)] = {
-                            "fc": round_to_half(float(row.get("fc", 7.0))),
-                            "gra": round_to_half(float(row.get("gra", 7.0))),
-                            "lr": round_to_half(float(row.get("lr", 7.0))),
-                        }
+                        raw_scorable = row.get("scorable", True)
+                        is_scorable = (
+                            raw_scorable.strip().lower() not in ("false", "0", "no")
+                            if isinstance(raw_scorable, str)
+                            else bool(raw_scorable)
+                        )
+                        if not is_scorable:
+                            out[int(idx)] = {
+                                "scorable": False,
+                                "skip_reason": str(row.get("skip_reason") or "non_substantive").strip() or "non_substantive",
+                            }
+                        else:
+                            out[int(idx)] = {
+                                "scorable": True,
+                                "fc": round_to_half(float(row.get("fc", 7.0))),
+                                "gra": round_to_half(float(row.get("gra", 7.0))),
+                                "lr": round_to_half(float(row.get("lr", 7.0))),
+                            }
             if out:
                 return out
             print(f"[LLM Evaluator] Attempt {attempt + 1} empty parse ({model}), retrying...")
@@ -395,13 +451,13 @@ def evaluate_conversation_linguistics(
     endpoint: Optional[str] = None,
     model: Optional[str] = None,
     api_key: Optional[str] = None,
-    precomputed_llm_results: Optional[Dict[int, Dict[str, float]]] = None,
+    precomputed_llm_results: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Holistically processes all turns of a conversation:
     1. LanguageTool + spaCy for GRA
     2. spaCy + wordfreq + NLTK for LR
-    3. Exactly ONE batch LLM call (deepseek-v4.1-flash) to assess contextual FC/LR/GRA
+    3. Exactly ONE batch LLM call (DeepSeek V4.1 Flash / deepseek-flash) to filter non-substantive turns and assess FC/LR/GRA
     4. Balanced blending with acoustic signals (all rounded to 0.5 band)
     """
     nlp = get_spacy_nlp()
@@ -417,9 +473,16 @@ def evaluate_conversation_linguistics(
             scored_turns, endpoint=endpoint, model=model, api_key=api_key
         )
 
-    # Empirical Bayes speaker-level acoustic pronunciation mean (reduces single-clip frame jitter)
+    non_substantive_ids = {
+        int(k) for k, v in llm_results.items() if isinstance(v, dict) and v.get("scorable") is False
+    }
+
+    # Empirical Bayes speaker-level acoustic pronunciation mean (excluding non-substantive turns)
     p_cont_vals = []
     for st in scored_turns:
+        st_id = int(st.get("index", st.get("id", 0)))
+        if st_id in non_substantive_ids:
+            continue
         sc0 = st.get("scores") or {}
         pv0 = sc0.get("p_continuous", sc0.get("score_pronunciation", sc0.get("accuracy")))
         if pv0 is not None:
@@ -431,8 +494,17 @@ def evaluate_conversation_linguistics(
             continue
 
         tr = t["transcript"].strip()
-        t_id = t.get("index", t.get("id", 0))
+        t_id = int(t.get("index", t.get("id", 0)))
+        llm_turn = llm_results.get(t_id)
 
+        if llm_turn and llm_turn.get("scorable") is False:
+            reason = str(llm_turn.get("skip_reason") or "non_substantive").strip() or "non_substantive"
+            t["scored"] = False
+            t["eligibility_reason"] = f"non_substantive:{reason}"
+            t["scores"] = None
+            t["overall"] = None
+            t["words_detail"] = [{"word": w, "status": "neutral"} for w in tr.split() if w.strip()]
+            continue
         # NLP analyses
         gra_info = analyze_gra_nlp(tr, nlp=nlp, lt=lt)
         lr_info = analyze_lr_nlp(tr, nlp=nlp)
@@ -449,10 +521,11 @@ def evaluate_conversation_linguistics(
 
         fc_acoustic = float(sc.get("fc_acoustic", sc.get("score_fluency_coherence", sc.get("fluency", 7.0))))
 
-        llm_turn = llm_results.get(int(t_id))
         if llm_turn:
-            # Contextual IELTS examiner (deepseek-v4.1-flash) blended with local NLP & acoustic signals
-            final_gra = round_to_half(0.85 * llm_turn["gra"] + 0.15 * nlp_gra)
+            # Contextual IELTS examiner (deepseek-flash) blended with local NLP & acoustic signals
+            # Prevent rule-based NLP from inflating a turn where the contextual LLM detected a grammar error
+            eff_nlp_gra = min(nlp_gra, llm_turn["gra"]) if llm_turn["gra"] <= 6.5 else nlp_gra
+            final_gra = round_to_half(0.85 * llm_turn["gra"] + 0.15 * eff_nlp_gra)
             final_lr = round_to_half(0.80 * llm_turn["lr"] + 0.20 * nlp_lr)
             final_fc = round_to_half(0.65 * llm_turn["fc"] + 0.35 * fc_acoustic)
         else:

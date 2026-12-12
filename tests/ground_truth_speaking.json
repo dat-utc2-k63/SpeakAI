@@ -1,0 +1,686 @@
+{
+  "dataset": "test-audio/data_AI_Speaking",
+  "teacher_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/teacher.mp3",
+  "students": [
+    {
+      "id": "Du",
+      "name": "Du",
+      "dialogue_audio": "test-audio/data_AI_Speaking/audio_2_nguoi/Du.mp3",
+      "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Du 9s.mp3",
+      "source_doc": "test-audio/data_AI_Speaking/cham_diem/Du.docx",
+      "summary": {
+        "fc": 7.0,
+        "lr": 7.1,
+        "gra": 7.6,
+        "p": 7.7,
+        "overall": 7.4
+      },
+      "turns": [
+        {
+          "stt": 1,
+          "teacher_prompt": "What's your name?",
+          "transcript": "My name is Du.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.5,
+          "note": "Câu đầy đủ, đúng cấu trúc giới thiệu tên."
+        },
+        {
+          "stt": 2,
+          "teacher_prompt": "How do you spell your name?",
+          "transcript": "D-U.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.5,
+          "note": "Đánh vần đúng; cần duy trì độ rõ của từng tên chữ cái."
+        },
+        {
+          "stt": 3,
+          "teacher_prompt": "How many people are there in your family?",
+          "transcript": "There are three people in my family.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 8.0,
+          "note": "Câu hoàn chỉnh, đúng cấu trúc There are + số lượng + people."
+        },
+        {
+          "stt": 4,
+          "teacher_prompt": "Who are they?",
+          "transcript": "My mom, my dad, and me.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 7.0,
+          "p": 7.5,
+          "note": "Liệt kê đúng và rõ; có thể nói thành câu đầy đủ: They are my mom, my dad, and me."
+        },
+        {
+          "stt": 5,
+          "teacher_prompt": "What is your favorite fruit?",
+          "transcript": "My favorite fruit is apple.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 6.5,
+          "p": 7.5,
+          "note": "Thiếu mạo từ an trước danh từ đếm được số ít."
+        },
+        {
+          "stt": 6,
+          "teacher_prompt": "What is your favorite food?",
+          "transcript": "My favorite food is pizza.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.5,
+          "note": "Câu đầy đủ, đúng cấu trúc và đúng trọng tâm."
+        },
+        {
+          "stt": 7,
+          "teacher_prompt": "What is your favorite drink?",
+          "transcript": "My favorite drink is Coca-Cola.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.5,
+          "note": "Câu đầy đủ, dùng đúng danh từ số ít drink và cấu trúc câu."
+        },
+        {
+          "stt": 8,
+          "teacher_prompt": "What color do you like?",
+          "transcript": "I like... turquoise.",
+          "fc": 6.5,
+          "lr": 7.5,
+          "gra": 8.0,
+          "p": 8.0,
+          "note": "Ý trả lời phù hợp nhưng có ngập ngừng trước tên màu."
+        },
+        {
+          "stt": 9,
+          "teacher_prompt": "What is your favorite weather?",
+          "transcript": "My favorite weather is sunny.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 7.0,
+          "p": 8.0,
+          "note": "Hiểu được ý; tự nhiên hơn: I like sunny weather."
+        },
+        {
+          "stt": 10,
+          "teacher_prompt": "What is your favorite animal?",
+          "transcript": "My favorite animal is the blue whale.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 7.0,
+          "p": 8.0,
+          "note": "Câu đúng và từ vựng cụ thể."
+        },
+        {
+          "stt": 11,
+          "teacher_prompt": "Why do you like the blue whale?",
+          "transcript": "Because it's bigger than the other animals.",
+          "fc": 7.0,
+          "lr": 7.5,
+          "gra": 8.5,
+          "p": 8.5,
+          "note": "Câu trả lời có lý do và dùng đúng cấu trúc so sánh hơn: bigger than."
+        }
+      ]
+    },
+    {
+      "id": "Duc",
+      "name": "Đức",
+      "dialogue_audio": "test-audio/data_AI_Speaking/audio_2_nguoi/Duc.mp3",
+      "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Văn Đức 9s.mp3",
+      "source_doc": "test-audio/data_AI_Speaking/cham_diem/Đức.docx",
+      "summary": {
+        "fc": 6.7,
+        "lr": 6.8,
+        "gra": 7.2,
+        "p": 7.3,
+        "overall": 7.0
+      },
+      "turns": [
+        {
+          "stt": 1,
+          "teacher_prompt": "What's your name?",
+          "transcript": "My name is Đức.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 8.0,
+          "note": "Câu đầy đủ, đúng cấu trúc giới thiệu tên."
+        },
+        {
+          "stt": 2,
+          "teacher_prompt": "How do you spell your name?",
+          "transcript": "D-U-C.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 8.0,
+          "note": "Đánh vần tên đúng theo phần trả lời."
+        },
+        {
+          "stt": 3,
+          "teacher_prompt": "How many people are there in your family?",
+          "transcript": "It's three.",
+          "fc": 6.5,
+          "lr": 6.0,
+          "gra": 6.5,
+          "p": 6.5,
+          "note": "Trả lời được số lượng nhưng chưa dùng đúng mẫu câu theo câu hỏi."
+        },
+        {
+          "stt": 4,
+          "teacher_prompt": "There are three people in your family?",
+          "transcript": "There are three people in my family.",
+          "fc": 6.5,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 8.0,
+          "note": "Câu hoàn chỉnh sau khi giáo viên gợi ý từng phần."
+        },
+        {
+          "stt": 5,
+          "teacher_prompt": "Who are they?",
+          "transcript": "Mother, father, and me.",
+          "fc": 6.5,
+          "lr": 7.0,
+          "gra": 6.5,
+          "p": 7.0,
+          "note": "Liệt kê đúng các thành viên; nên nói thành câu đầy đủ."
+        },
+        {
+          "stt": 6,
+          "teacher_prompt": "What is your favorite fruit?",
+          "transcript": "My favorite fruit is strawberry.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 6.5,
+          "p": 7.0,
+          "note": "Thiếu mạo từ a trước danh từ đếm được số ít."
+        },
+        {
+          "stt": 7,
+          "teacher_prompt": "What is your favorite food?",
+          "transcript": "My favorite fruit is... My favorite fruit is sweet.",
+          "fc": 6.0,
+          "lr": 7.0,
+          "gra": 7.0,
+          "p": 7.0,
+          "note": "Chưa trả lời đúng câu hỏi về favorite food; lặp lại fruit và dùng tính từ sweet."
+        },
+        {
+          "stt": 8,
+          "teacher_prompt": "What is your favorite drink?",
+          "transcript": "My favorite drink is cola.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.0,
+          "note": "Câu đầy đủ, đúng cấu trúc và trả lời đúng trọng tâm."
+        },
+        {
+          "stt": 9,
+          "teacher_prompt": "What color do you like?",
+          "transcript": "I like green.",
+          "fc": 7.0,
+          "lr": 6.5,
+          "gra": 8.0,
+          "p": 7.0,
+          "note": "Câu ngắn nhưng đúng và tự nhiên."
+        },
+        {
+          "stt": 10,
+          "teacher_prompt": "What weather do you like?",
+          "transcript": "I like snowy.",
+          "fc": 6.5,
+          "lr": 6.5,
+          "gra": 6.5,
+          "p": 7.0,
+          "note": "Snowy là tính từ mô tả thời tiết; nên nói: I like snowy weather."
+        },
+        {
+          "stt": 11,
+          "teacher_prompt": "What is your favorite animal?",
+          "transcript": "My favorite animal is mantis.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 6.5,
+          "p": 7.5,
+          "note": "Thiếu mạo từ a trước danh từ đếm được số ít."
+        },
+        {
+          "stt": 12,
+          "teacher_prompt": "Why do you like mantises?",
+          "transcript": "Because they can eat insects.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 7.5,
+          "p": 8.0,
+          "note": "Có đưa ra lý do phù hợp."
+        }
+      ]
+    },
+    {
+      "id": "Khoa",
+      "name": "Khoa",
+      "dialogue_audio": "test-audio/data_AI_Speaking/audio_2_nguoi/Khoa.mp3",
+      "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Khoa 9s.mp3",
+      "source_doc": "test-audio/data_AI_Speaking/cham_diem/Khoa.pdf",
+      "summary": {
+        "fc": 6.9,
+        "lr": 6.9,
+        "gra": 7.3,
+        "p": 7.3,
+        "overall": 7.1
+      },
+      "turns": [
+        {
+          "stt": 1,
+          "teacher_prompt": "What's your name?",
+          "transcript": "My name is Khoa.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.0,
+          "note": "Câu đầy đủ, đúng cấu trúc."
+        },
+        {
+          "stt": 2,
+          "teacher_prompt": "How do you spell your name?",
+          "transcript": "K-H-O-A.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 7.0,
+          "p": 6.5,
+          "note": "Đánh vần tên; cần phát âm tên chữ cái rõ ràng."
+        },
+        {
+          "stt": 3,
+          "teacher_prompt": "How many people are there in your family?",
+          "transcript": "There are five people in my house.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 7.5,
+          "p": 7.5,
+          "note": "Câu đúng; dùng in my family sát câu hỏi hơn in my house."
+        },
+        {
+          "stt": 4,
+          "teacher_prompt": "Who are they?",
+          "transcript": "My sister, my mother, my grandma, my aunt and me.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 7.5,
+          "p": 7.5,
+          "note": "Liệt kê đúng 5 người; nên luyện nói thành câu: They are..."
+        },
+        {
+          "stt": 5,
+          "teacher_prompt": "What is your favorite fruit?",
+          "transcript": "My favorite food is grape.",
+          "fc": 6.5,
+          "lr": 6.5,
+          "gra": 7.0,
+          "p": 6.5,
+          "note": "Câu hỏi về fruit nhưng học sinh nói food; grape nên dùng số nhiều hoặc a grape."
+        },
+        {
+          "stt": 6,
+          "teacher_prompt": "What is your favorite food?",
+          "transcript": "My favorite food is rice and meat.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 8.5,
+          "note": "Câu đầy đủ, trả lời đúng câu hỏi."
+        },
+        {
+          "stt": 7,
+          "teacher_prompt": "What is your favorite drink?",
+          "transcript": "My favorite drinks is orange juice.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 6.0,
+          "p": 7.0,
+          "note": "Sai hòa hợp chủ-vị; nên nói My favorite drink is orange juice."
+        },
+        {
+          "stt": 8,
+          "teacher_prompt": "What is your favorite color?",
+          "transcript": "My favorite color is red.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 6.5,
+          "note": "Không nhấn âm vào phụ âm cuối từ red."
+        },
+        {
+          "stt": 9,
+          "teacher_prompt": "What is your favorite weather?",
+          "transcript": "My favorite weather is windy.",
+          "fc": 7.0,
+          "lr": 6.5,
+          "gra": 7.0,
+          "p": 8.0,
+          "note": "Hiểu được ý; tự nhiên hơn: I like windy weather."
+        },
+        {
+          "stt": 10,
+          "teacher_prompt": "What is your favorite animal?",
+          "transcript": "My favorite animal is cat.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 6.5,
+          "p": 7.0,
+          "note": "Thiếu mạo từ a trước danh từ số ít cat."
+        },
+        {
+          "stt": 11,
+          "teacher_prompt": "Why do you like cats?",
+          "transcript": "Because it's very cute.",
+          "fc": 6.5,
+          "lr": 7.0,
+          "gra": 7.0,
+          "p": 8.5,
+          "note": "Trả lời đúng lý do; có thể mở rộng."
+        },
+        {
+          "stt": 12,
+          "teacher_prompt": "Thank you, goodbye!",
+          "transcript": "Goodbye.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.0,
+          "note": "Phản hồi phù hợp khi kết thúc cuộc hội thoại."
+        }
+      ]
+    },
+    {
+      "id": "Sophia",
+      "name": "Sophia",
+      "dialogue_audio": "test-audio/data_AI_Speaking/audio_2_nguoi/Sophia.mp3",
+      "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Sophia 9s.mp3",
+      "source_doc": "test-audio/data_AI_Speaking/cham_diem/Sophia.pdf",
+      "summary": {
+        "fc": 7.0,
+        "lr": 7.0,
+        "gra": 7.5,
+        "p": 7.2,
+        "overall": 7.0
+      },
+      "turns": [
+        {
+          "stt": 1,
+          "teacher_prompt": "What's your name?",
+          "transcript": "My name is Sophia.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 8.0,
+          "note": "Câu đầy đủ, đúng cấu trúc giới thiệu tên."
+        },
+        {
+          "stt": 2,
+          "teacher_prompt": "How do you spell your name?",
+          "transcript": "S-O-P-H-I-A.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.5,
+          "note": "Đánh vần đúng; cần duy trì độ rõ của từng tên chữ cái."
+        },
+        {
+          "stt": 3,
+          "teacher_prompt": "How many people are there in your family?",
+          "transcript": "There are four people in my family.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.5,
+          "note": "Câu hoàn chỉnh, đúng cấu trúc There are + số lượng + people."
+        },
+        {
+          "stt": 4,
+          "teacher_prompt": "Who are they?",
+          "transcript": "My mom, my dad, my baby brother, and me.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 7.0,
+          "p": 8.0,
+          "note": "Liệt kê rõ và đủ thành viên."
+        },
+        {
+          "stt": 5,
+          "teacher_prompt": "What is your favorite fruit?",
+          "transcript": "Food or fruit?",
+          "fc": 7.5,
+          "lr": 7.0,
+          "gra": 7.0,
+          "p": 7.0,
+          "note": "Chủ động hỏi lại để xác nhận yêu cầu; thể hiện khả năng tương tác tốt."
+        },
+        {
+          "stt": 6,
+          "teacher_prompt": "Fruit. What is your favorite fruit?",
+          "transcript": "My favorite fruit is coconut.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.5,
+          "note": "Trả lời đúng câu hỏi sau khi giáo viên xác nhận fruit."
+        },
+        {
+          "stt": 7,
+          "teacher_prompt": "What is your favorite food?",
+          "transcript": "My favorite food is sushi.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 6.0,
+          "note": "Câu đầy đủ, đúng cấu trúc và đúng trọng tâm nhưng phát âm sai từ sushi."
+        },
+        {
+          "stt": 8,
+          "teacher_prompt": "What is your favorite drink?",
+          "transcript": "My favorite drink is orange juice.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.5,
+          "note": "Dùng đúng danh từ số ít drink và cấu trúc câu."
+        },
+        {
+          "stt": 9,
+          "teacher_prompt": "What is your favorite color?",
+          "transcript": "My favorite color is pink.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.5,
+          "note": "Câu đầy đủ, đúng ngữ pháp."
+        },
+        {
+          "stt": 10,
+          "teacher_prompt": "What is your favorite weather?",
+          "transcript": "My favorite weather is snowy.",
+          "fc": 7.0,
+          "lr": 6.5,
+          "gra": 7.0,
+          "p": 7.0,
+          "note": "Hiểu được ý; tự nhiên hơn: I like snowy weather."
+        },
+        {
+          "stt": 11,
+          "teacher_prompt": "What is your favorite animal?",
+          "transcript": "My favorite animal is cat.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 6.5,
+          "p": 7.0,
+          "note": "Thiếu mạo từ a: My favorite animal is a cat."
+        },
+        {
+          "stt": 12,
+          "teacher_prompt": "Why do you like cats?",
+          "transcript": "I like cats because it's cute and small.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 6.0,
+          "p": 6.5,
+          "note": "Chưa thống nhất số nhiều cats với đại từ it."
+        }
+      ]
+    },
+    {
+      "id": "Vinh",
+      "name": "Vinh",
+      "dialogue_audio": "test-audio/data_AI_Speaking/audio_2_nguoi/Vinh.mp3",
+      "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Công Vinh 9s..mp3",
+      "source_doc": "test-audio/data_AI_Speaking/cham_diem/Vinh.pdf",
+      "summary": {
+        "fc": 6.8,
+        "lr": 6.8,
+        "gra": 7.2,
+        "p": 6.8,
+        "overall": 6.9
+      },
+      "turns": [
+        {
+          "stt": 1,
+          "teacher_prompt": "What's your name?",
+          "transcript": "My name is Vinh.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.0,
+          "note": "Câu đầy đủ, đúng cấu trúc."
+        },
+        {
+          "stt": 2,
+          "teacher_prompt": "How do you spell your name?",
+          "transcript": "V-I-N-H.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 6.0,
+          "note": "Đánh vần tên còn sai ở chữ H."
+        },
+        {
+          "stt": 3,
+          "teacher_prompt": "How old are you?",
+          "transcript": "I'm 8 years old.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 8.0,
+          "note": "Câu hoàn chỉnh."
+        },
+        {
+          "stt": 4,
+          "teacher_prompt": "How many people are there in your family?",
+          "transcript": "Six people.",
+          "fc": 6.0,
+          "lr": 7.0,
+          "gra": 6.0,
+          "p": 6.0,
+          "note": "Đúng ý nhưng chưa thành câu."
+        },
+        {
+          "stt": 5,
+          "teacher_prompt": "Can you say a full sentence? There are...",
+          "transcript": "There are six people in my family.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 8.5,
+          "note": "Nói đúng sau khi giáo viên gợi ý cấu trúc."
+        },
+        {
+          "stt": 6,
+          "teacher_prompt": "Who are they?",
+          "transcript": "My mom, Dad, three sister, and me.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 6.5,
+          "p": 6.0,
+          "note": "Không nhấn âm vào danh từ số nhiều three sisters."
+        },
+        {
+          "stt": 7,
+          "teacher_prompt": "What is your favorite fruit?",
+          "transcript": "My favorite fruit is watermelon.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 7.0,
+          "note": "Câu đầy đủ, từ vựng phù hợp."
+        },
+        {
+          "stt": 8,
+          "teacher_prompt": "What is your favorite food?",
+          "transcript": "My favorite food is chicken.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 6.5,
+          "note": "Câu đầy đủ, đúng cấu trúc nhưng phát âm sai phụ âm cuối từ food."
+        },
+        {
+          "stt": 9,
+          "teacher_prompt": "What is your favorite drink?",
+          "transcript": "My favorite is soda.",
+          "fc": 6.0,
+          "lr": 6.0,
+          "gra": 6.0,
+          "p": 6.0,
+          "note": "Câu thiếu chủ ngữ My favorite drink."
+        },
+        {
+          "stt": 10,
+          "teacher_prompt": "What is your favorite color?",
+          "transcript": "My favorite color is black.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 8.0,
+          "p": 6.5,
+          "note": "Câu đầy đủ, đúng cấu trúc nhưng phát âm thiếu phụ âm cuối từ black."
+        },
+        {
+          "stt": 11,
+          "teacher_prompt": "What is your favorite weather?",
+          "transcript": "My favorite weather is sunny.",
+          "fc": 7.0,
+          "lr": 6.0,
+          "gra": 7.0,
+          "p": 8.5,
+          "note": "Tự nhiên hơn: I like sunny weather."
+        },
+        {
+          "stt": 12,
+          "teacher_prompt": "What is your favorite animal?",
+          "transcript": "My favorite animal is lion.",
+          "fc": 7.0,
+          "lr": 6.0,
+          "gra": 6.0,
+          "p": 6.0,
+          "note": "Thiếu mạo từ a trước lion."
+        },
+        {
+          "stt": 13,
+          "teacher_prompt": "Why do you like lions?",
+          "transcript": "I like lion because it's strong.",
+          "fc": 7.0,
+          "lr": 7.0,
+          "gra": 6.0,
+          "p": 6.5,
+          "note": "Thiếu mạo từ a/the trước lion và phát âm sai từ because."
+        }
+      ]
+    }
+  ]
+}

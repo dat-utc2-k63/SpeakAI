@@ -96,12 +96,12 @@ export function getServerEnv(customEnv?: Record<string, string | undefined>): Re
       (pick('INTERNAL_SPEAKAI_API_URL', 'SPEAKAI_API_URL') || 'http://127.0.0.1:8000').replace(/\/+$/, ''),
     SPEAKAI_PUBLIC_API_URL:
       (pick('NEXT_PUBLIC_SPEAKAI_API_URL', 'SPEAKAI_PUBLIC_API_URL') || '/gpu').replace(/\/+$/, ''),
-    LLM_API_KEY: pick('LLM_API_KEY', 'SPEAKAI_LLM_API_KEY'),
+    LLM_API_KEY: pick('LLM_API_KEY', 'DEEPSEEK_API_KEY', 'SPEAKAI_LLM_API_KEY'),
     DEFAULT_LLM_ENDPOINT:
       pick('DEFAULT_LLM_ENDPOINT', 'NEXT_PUBLIC_DEFAULT_LLM_ENDPOINT') ||
-      'https://revidapi.com/v1/chat/completions',
+      'https://api.deepseek.com/chat/completions',
     DEFAULT_LLM_MODEL:
-      pick('DEFAULT_LLM_MODEL', 'NEXT_PUBLIC_DEFAULT_LLM_MODEL') || 'deepseek-v4.1-flash',
+      pick('DEFAULT_LLM_MODEL', 'NEXT_PUBLIC_DEFAULT_LLM_MODEL') || 'deepseek-flash',
     COOKIE_SECURE: pick('COOKIE_SECURE') || 'false',
     PG_POOL_MAX: pick('PG_POOL_MAX') || '20',
     PG_STATEMENT_TIMEOUT_MS: pick('PG_STATEMENT_TIMEOUT_MS') || '30000',

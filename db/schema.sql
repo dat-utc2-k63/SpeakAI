@@ -53,13 +53,13 @@ create table if not exists public.global_settings (
   id integer primary key default 1,
   api_url text not null default '/gpu',
   llm_api_key text,
-  llm_api_url text default 'https://revidapi.com/v1/chat/completions',
-  llm_model text default 'deepseek-v4.1-flash',
+  llm_api_url text default 'https://api.deepseek.com/chat/completions',
+  llm_model text default 'deepseek-flash',
   updated_at timestamp with time zone default timezone('utc'::text, now())
 );
 
 insert into public.global_settings (id, api_url, llm_api_url, llm_model)
-values (1, '/gpu', 'https://revidapi.com/v1/chat/completions', 'deepseek-v4.1-flash')
+values (1, '/gpu', 'https://api.deepseek.com/chat/completions', 'deepseek-flash')
 on conflict (id) do nothing;
 
 -- ==============================================================================

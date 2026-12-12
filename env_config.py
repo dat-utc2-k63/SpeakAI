@@ -15,8 +15,8 @@ from urllib.parse import quote_plus
 ROOT = Path(__file__).resolve().parent
 DEFAULT_ENV_FILE = ROOT / ".env"
 
-DEFAULT_LLM_ENDPOINT = "https://revidapi.com/v1/chat/completions"
-DEFAULT_LLM_MODEL = "deepseek-v4.1-flash"
+DEFAULT_LLM_ENDPOINT = "https://api.deepseek.com/chat/completions"
+DEFAULT_LLM_MODEL = "deepseek-flash"
 
 _ENV_LOADED = False
 
@@ -97,5 +97,5 @@ def get_llm_api_key() -> str:
     """Return optional server-side fallback LLM API key."""
     return get_secret(
         "LLM_API_KEY",
-        aliases=("SPEAKAI_LLM_API_KEY",),
+        aliases=("DEEPSEEK_API_KEY", "SPEAKAI_LLM_API_KEY"),
     )

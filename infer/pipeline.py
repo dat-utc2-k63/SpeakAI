@@ -1019,16 +1019,32 @@ class SpeakingPipeline:
                     nxt = candidates[i + 1]
                     gap = float(nxt["start_sec"]) - float(curr["end_sec"])
 
-                    other_spoke_full_turn = _has_intervening_teacher(curr["end_sec"], nxt["start_sec"], max_cue=0.3)
+                    curr_txt = (curr.get("transcript") or "").strip()
+                    nxt_txt = (nxt.get("transcript") or "").strip()
+                    other_spoke_full_turn = _has_intervening_teacher(curr["end_sec"], nxt["start_sec"], max_cue=0.12)
 
-                    # Case A: Acoustic continuity (short pause <= 2.5s, no intervening teacher turn)
-                    acoustic_merge = (0 <= gap <= 2.5) and not other_spoke_full_turn
+                    if curr_txt.rstrip().endswith("?"):
+                        break
+
+                    both_independent_clauses = (
+                        _has_finite_verb(curr_txt)
+                        and not _is_incomplete_turn(curr_txt)
+                        and _has_finite_verb(nxt_txt)
+                        and not _is_dependent_fragment(nxt_txt)
+                    )
+
+                    # Case A: Acoustic continuity (short pause <= 2.5s, no intervening teacher turn, not two independent clauses separated > 0.6s)
+                    acoustic_merge = (
+                        (0 <= gap <= 2.5)
+                        and not other_spoke_full_turn
+                        and not (both_independent_clauses and gap > 0.6)
+                    )
 
                     # Case B: Syntactic incompleteness across a brief teacher scaffolding cue
                     syntactic_merge = (
                         (0 <= gap <= 3.0)
                         and not _intervening_is_new_question(curr["end_sec"], nxt["start_sec"])
-                        and (_is_incomplete_turn(curr.get("transcript", "")) or _is_dependent_fragment(nxt.get("transcript", "")))
+                        and (_is_incomplete_turn(curr_txt) or _is_dependent_fragment(nxt_txt))
                     )
 
                     if not (acoustic_merge or syntactic_merge):
@@ -1158,7 +1174,7 @@ class SpeakingPipeline:
         if is_student:
             _attach_teacher_prompts(candidates, teacher_sentences)
 
-        # ── Step 5 + 6 (Parallelized): Run DeepSeek v4.1 Flash LLM batch concurrently with GPU WavLM+L2-MDD ──
+        # ── Step 5 + 6 (Parallelized): Run DeepSeek V4.1 Flash (deepseek-flash) LLM batch concurrently with GPU WavLM+L2-MDD ──
         elig_cfg = self.config.get("eligibility") or {}
         llm_future = None
         llm_pool = None
@@ -1679,7 +1695,7 @@ class SpeakingPipeline:
                 print(f"[{role}] AsrErrorCorrector practice notice: {asr_corr_err}")
         t_asr_corr = time.perf_counter() - t_asr_corr_start
 
-        # ── Step 4 + 5 (Parallelized): Overlap DeepSeek v4.1 Flash LLM batch with GPU WavLM+L2-MDD ──
+        # ── Step 4 + 5 (Parallelized): Overlap DeepSeek V4.1 Flash (deepseek-flash) LLM batch with GPU WavLM+L2-MDD ──
         elig_cfg = self.config.get("eligibility") or {}
         llm_future = None
         llm_pool = None

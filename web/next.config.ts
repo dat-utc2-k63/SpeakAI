@@ -53,14 +53,14 @@ const nextConfig: NextConfig = {
       process.env.DEFAULT_LLM_ENDPOINT ||
       fallback.NEXT_PUBLIC_DEFAULT_LLM_ENDPOINT ||
       fallback.DEFAULT_LLM_ENDPOINT ||
-      'https://revidapi.com/v1/chat/completions'
+      'https://api.deepseek.com/chat/completions'
     ).trim(),
     NEXT_PUBLIC_DEFAULT_LLM_MODEL: (
       process.env.NEXT_PUBLIC_DEFAULT_LLM_MODEL ||
       process.env.DEFAULT_LLM_MODEL ||
       fallback.NEXT_PUBLIC_DEFAULT_LLM_MODEL ||
       fallback.DEFAULT_LLM_MODEL ||
-      'deepseek-v4.1-flash'
+      'deepseek-flash'
     ).trim(),
     NEXT_PUBLIC_SPEAKAI_API_URL: (
       process.env.NEXT_PUBLIC_SPEAKAI_API_URL ||

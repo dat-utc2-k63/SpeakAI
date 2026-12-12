@@ -16,15 +16,15 @@ export async function GET(): Promise<Response> {
 
     return jsonResponse(200, {
       api_url: (row?.api_url || env.SPEAKAI_PUBLIC_API_URL || '/gpu').trim(),
-      llm_api_url: (row?.llm_api_url || env.DEFAULT_LLM_ENDPOINT || 'https://revidapi.com/v1/chat/completions').trim(),
-      llm_model: (row?.llm_model || env.DEFAULT_LLM_MODEL || 'deepseek-v4.1-flash').trim(),
+      llm_api_url: (row?.llm_api_url || env.DEFAULT_LLM_ENDPOINT || 'https://api.deepseek.com/chat/completions').trim(),
+      llm_model: (row?.llm_model || env.DEFAULT_LLM_MODEL || 'deepseek-flash').trim(),
     });
   } catch {
     const env = getServerEnv();
     return jsonResponse(200, {
       api_url: env.SPEAKAI_PUBLIC_API_URL || '/gpu',
-      llm_api_url: env.DEFAULT_LLM_ENDPOINT || 'https://revidapi.com/v1/chat/completions',
-      llm_model: env.DEFAULT_LLM_MODEL || 'deepseek-v4.1-flash',
+      llm_api_url: env.DEFAULT_LLM_ENDPOINT || 'https://api.deepseek.com/chat/completions',
+      llm_model: env.DEFAULT_LLM_MODEL || 'deepseek-flash',
     });
   }
 }

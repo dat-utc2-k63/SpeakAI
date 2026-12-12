@@ -50,11 +50,13 @@ def post_llm_chat_completion(
     max_tokens: int = 4096,
     timeout: float = 120.0,
     stream: bool = True,
+    response_format: Optional[Dict[str, Any]] = None,
+    thinking_type: Optional[str] = "disabled",
 ) -> Tuple[Optional[str], Optional[int], Optional[str]]:
     """
-    Call an OpenAI-compatible chat completion endpoint (enable_thinking=False).
+    Call an OpenAI-compatible DeepSeek chat completion endpoint (default thinking disabled).
     Uses SSE streaming when supported so long responses stay alive without socket stalls,
-    and discards hidden reasoning tokens cleanly while collecting answer content.
+    and discards reasoning_content tokens cleanly while collecting answer content.
     Returns (content, http_status, error_detail).
     """
     import requests
@@ -67,16 +69,18 @@ def post_llm_chat_completion(
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",
-        "x-api-key": api_key,
     }
-    payload = {
+    payload: Dict[str, Any] = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
-        "enable_thinking": False,
         "stream": stream,
     }
+    if thinking_type is not None:
+        payload["thinking"] = {"type": thinking_type}
+    if response_format is not None:
+        payload["response_format"] = response_format
 
     with sess.post(
         endpoint,
@@ -116,15 +120,18 @@ def post_llm_chat_completion(
         return "".join(parts).strip(), resp.status_code, None
 
 
-TIMELINE_SYSTEM_PROMPT = """ASR post-editor for English two-speaker dialogue lines (id|T or S|text).
-Use full conversation context to fix ONLY clear Whisper/ASR errors on T or S (homophones, L2/Vietnamese phonetic confusions, garbled phrases, letter spellings formatted as "A-N-N-A.").
-Preserve genuine learner grammar errors and punctuation; never paraphrase or invent clauses.
-Reply immediately in English JSON array of changed turns only (or []): [{"id":1,"text":"..."}]"""
+TIMELINE_SYSTEM_PROMPT = """English ASR post-editor for Teacher (T) and ESL Student (S) lines ("id|T or S|text").
+Use full dialogue context (T questions + T echoes/recaps) to fix ONLY clear Whisper errors:
+- Teacher-echo repair: if S has a garbled/nonsensical span and the next T turn echoes the intended word, fix only that span keeping S's grammar.
+- Clear homophones & minimal pairs: fix existential/pronoun homophones contradicted by context (e.g. "They are <N>..." -> "There are <N>..."), impossible duplicate clarifications ("X or X?"), and letter spellings ("A-N-N-A.").
+- Cross-turn phonetic repair: if S has a phonetically corrupted noun/number contradicted by the asked topic word or clearly clarified by S's immediately following full-sentence turn, fix only that corrupted word while preserving S's grammar.
+Preserve ALL learner grammar/vocab errors (missing a/an, missing -s, S-V/pronoun mismatch, "My favorite is X", bare adj objects, "..." pauses, valid mischosen words like food/fruit). Never paraphrase or expand.
+Return JSON of changed turns only: {"corrections":[{"id":1,"text":"..."}]}"""
 
-SEQUENCE_SYSTEM_PROMPT = """ASR post-editor for English speech sequence. Input JSON: [{"id":1,"q":"optional prompt","a":"transcript"}].
-Use q and surrounding turns to fix ONLY clear acoustic ASR errors and letter spellings ("A-N-N-A.").
-Preserve learner grammar errors; never paraphrase.
-Reply immediately in English JSON array of changed turns only (or []): [{"id":1,"text":"..."}]"""
+SEQUENCE_SYSTEM_PROMPT = """English ASR post-editor for [{"id":1,"q":"optional","a":"transcript"}].
+Use q and context to fix ONLY clear Whisper acoustic errors, homophones, and letter spellings ("A-N-N-A.").
+Preserve ALL learner grammar/vocab errors (missing a/an, missing -s, S-V errors, "..." pauses); never paraphrase or expand.
+Return JSON of changed turns only: {"corrections":[{"id":1,"text":"..."}]}"""
 
 
 def normalize_whitespace(text: str) -> str:
@@ -132,11 +139,31 @@ def normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
 
 
+def normalize_letter_spelling(text: str, teacher_prompt: Optional[str] = None) -> Optional[str]:
+    """Normalize isolated single-letter spelling turns (e.g. 'S o p h i a.' -> 'S-O-P-H-I-A.')."""
+    s = normalize_whitespace(text)
+    if not s:
+        return None
+    stripped = re.sub(r"[.!?]+$", "", s).strip()
+    if not re.fullmatch(r"[A-Za-z](?:[\s,.\-]+[A-Za-z]){1,14}", stripped):
+        return None
+    letters = re.findall(r"[A-Za-z]", stripped)
+    if len(letters) < 2:
+        return None
+    asks_spell = bool(teacher_prompt and re.search(r"\bspell(?:ing)?\b", teacher_prompt, re.I))
+    if len(letters) == 2 and tuple(ch.lower() for ch in letters) in {("i", "a"), ("a", "i")} and not asks_spell:
+        return None
+    return "-".join(ch.upper() for ch in letters) + "."
+
+
 def deterministic_clean_transcript(text: str, teacher_prompt: Optional[str] = None) -> str:
-    """Minimal whitespace and ALL-CAPS normalizer without heuristic word manipulation."""
+    """Minimal whitespace, letter-spelling, and ALL-CAPS normalizer without heuristic word manipulation."""
     s = normalize_whitespace(text)
     if not s:
         return ""
+    spelled = normalize_letter_spelling(s, teacher_prompt=teacher_prompt)
+    if spelled is not None:
+        return spelled
     # Normalize ALL-CAPS ASR outputs to natural sentence case (preserving letter-by-letter spellings like D-U-C)
     is_spelling = bool(re.match(r"^[A-Za-z](?:-[A-Za-z])+\.?$", s.replace(" ", "")))
     if not is_spelling and s.isupper() and len(s) > 2:
@@ -172,17 +199,41 @@ def _is_plausible_correction(orig: str, cand: str) -> bool:
     return True
 
 
+def _extract_list_from_parsed(parsed: Any) -> Optional[List[Dict[str, Any]]]:
+    if isinstance(parsed, list):
+        return [x for x in parsed if isinstance(x, dict)]
+    if isinstance(parsed, dict):
+        for key in ("corrections", "items", "turns", "results", "data"):
+            val = parsed.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+        for val in parsed.values():
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+    return None
+
+
 def _parse_json_corrections(content: str) -> Optional[List[Dict[str, Any]]]:
     cleaned = content.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```\w*\n?", "", cleaned)
         cleaned = re.sub(r"\n?```$", "", cleaned).strip()
 
-    for candidate in (cleaned,):
+    try:
+        parsed = json.loads(cleaned)
+        extracted = _extract_list_from_parsed(parsed)
+        if extracted is not None:
+            return extracted
+    except Exception:
+        pass
+
+    obj_match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if obj_match:
         try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, list):
-                return parsed
+            parsed = json.loads(obj_match.group(0))
+            extracted = _extract_list_from_parsed(parsed)
+            if extracted is not None:
+                return extracted
         except Exception:
             pass
 
@@ -190,15 +241,18 @@ def _parse_json_corrections(content: str) -> Optional[List[Dict[str, Any]]]:
     if match:
         try:
             parsed = json.loads(match.group(0))
-            if isinstance(parsed, list):
-                return parsed
+            extracted = _extract_list_from_parsed(parsed)
+            if extracted is not None:
+                return extracted
         except Exception:
             pass
 
     salvaged = []
     for obj_str in re.findall(r"\{[^{}]+\}", cleaned):
         try:
-            salvaged.append(json.loads(obj_str))
+            obj = json.loads(obj_str)
+            if isinstance(obj, dict) and "id" in obj:
+                salvaged.append(obj)
         except Exception:
             pass
     return salvaged if salvaged else None
@@ -218,17 +272,20 @@ class AsrErrorCorrector:
         self.enable_llm = enable_llm
         self.timeout = timeout
         self.endpoint = endpoint
-        self.model = model or "deepseek-v4.1-flash"
+        self.model = model
         self.api_key = api_key
 
-        if self.enable_llm and not self.api_key:
+        if self.enable_llm:
             try:
                 import env_config
-                self.api_key = env_config.get_llm_api_key()
+                if not self.api_key:
+                    self.api_key = env_config.get_llm_api_key()
                 self.endpoint = self.endpoint or env_config.get_secret("DEFAULT_LLM_ENDPOINT", env_config.DEFAULT_LLM_ENDPOINT)
-                self.model = env_config.get_secret("DEFAULT_LLM_MODEL", env_config.DEFAULT_LLM_MODEL)
+                self.model = self.model or env_config.get_secret("DEFAULT_LLM_MODEL", env_config.DEFAULT_LLM_MODEL)
             except Exception:
                 pass
+        self.endpoint = self.endpoint or "https://api.deepseek.com/chat/completions"
+        self.model = self.model or "deepseek-flash"
 
     def correct_turns(self, turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Correct an entire dialogue timeline (or turn sequence) in one API call without hardcoded bias."""
@@ -285,15 +342,17 @@ class AsrErrorCorrector:
                 content, status_code, err_text = post_llm_chat_completion(
                     self.endpoint,
                     self.api_key,
-                    self.model or "deepseek-v4.1-flash",
+                    self.model or "deepseek-flash",
                     [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_content},
                     ],
                     temperature=0.0,
-                    max_tokens=4096,
+                    max_tokens=1024,
                     timeout=max(float(self.timeout), 120.0),
                     stream=True,
+                    response_format={"type": "json_object"},
+                    thinking_type="disabled",
                 )
 
                 if content is None:
@@ -319,7 +378,8 @@ class AsrErrorCorrector:
                         tid = int(t.get("turn_id", idx))
                         new_val = corr_map.get(tid)
                         if new_val and _is_plausible_correction(t.get("transcript", ""), new_val):
-                            t["transcript"] = new_val
+                            spelled_val = normalize_letter_spelling(new_val, teacher_prompt=t.get("teacher_prompt"))
+                            t["transcript"] = spelled_val if spelled_val is not None else new_val
                     return results
             except requests.exceptions.Timeout as exc:
                 logger.warning(f"[AsrCorrector] Attempt {attempt + 1} LLM timeout notice ({exc}).")
