@@ -25,6 +25,7 @@ echo "[1/7] Cài đặt gói hệ thống (PostgreSQL, Nginx, FFmpeg, Java 17, P
 apt-get update -y
 apt-get install -y --no-install-recommends \
   ca-certificates curl gnupg locales tzdata \
+  nano tmux \
   build-essential pkg-config git unzip \
   ffmpeg libsndfile1 openjdk-17-jre-headless \
   python3 python3-pip python3-venv python3-dev \
