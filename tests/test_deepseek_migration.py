@@ -284,6 +284,22 @@ class DeepSeekMigrationTests(unittest.TestCase):
         inst.to("cuda:0")
         self.assertEqual(inst.device.type, "cpu")
 
+    def test_build_context_prompt_for_turn_extracts_concise_question(self):
+        from infer.pipeline import build_context_prompt_for_turn
+
+        self.assertEqual(
+            build_context_prompt_for_turn("oh you like coca-cola all right so what color do you like"),
+            "What color do you like?",
+        )
+        self.assertEqual(
+            build_context_prompt_for_turn("Hello Sophia, how do you spell your name?"),
+            "A-B-C-D-E-F-G-H-I-J-K-L-M-N-O-P-Q-R-S-T-U-V-W-X-Y-Z.",
+        )
+        self.assertIsNone(build_context_prompt_for_turn("Hi, what's your name?"))
+        self.assertIsNone(build_context_prompt_for_turn("Thank you."))
+        self.assertIsNone(build_context_prompt_for_turn("Okay."))
+        self.assertIsNone(build_context_prompt_for_turn("Great."))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -121,11 +121,11 @@ def post_llm_chat_completion(
 
 
 TIMELINE_SYSTEM_PROMPT = """English ASR post-editor for Teacher (T) and ESL Student (S) lines ("id|T or S|text").
-Use full dialogue context (T questions + T echoes/recaps) to fix ONLY clear Whisper errors:
-- Teacher-echo repair: if S has a garbled/nonsensical span and the next T turn echoes the intended word, fix only that span keeping S's grammar.
-- Clear homophones & minimal pairs: fix existential/pronoun homophones contradicted by context (e.g. "They are <N>..." -> "There are <N>..."), impossible duplicate clarifications ("X or X?"), and letter spellings ("A-N-N-A.").
-- Cross-turn phonetic repair: if S has a phonetically corrupted noun/number contradicted by the asked topic word or clearly clarified by S's immediately following full-sentence turn, fix only that corrupted word while preserving S's grammar.
-Preserve ALL learner grammar/vocab errors (missing a/an, missing -s, S-V/pronoun mismatch, "My favorite is X", bare adj objects, "..." pauses, valid mischosen words like food/fruit). Never paraphrase or expand.
+Use full dialogue context (T questions, recaps, and S adjacent turns) to fix ONLY clear Whisper acoustic errors:
+- Teacher-echo repair: if S has a garbled/nonsensical span (or heavily garbled line) and the following T turn directly echoes/recaps what S said (e.g. "you like X because Y"), reconstruct only the corrupted span from phonetic clues + T's echo while keeping S's learner grammar.
+- One-way name-from-spelling: NEVER rewrite a letter-by-letter spelling turn (e.g. "D-U-C.") to match a spoken name. Conversely, when S says "My name is <X>" and immediately answers a spelling question with a clean letter spelling (e.g. "D-U."), replace "<X>" with that spelled name (capitalized) if "<X>" is an accent/phonetic ASR variant of it.
+- Strict phonetic minimal-pair repair: ONLY replace an impossible/out-of-category word (or impossible duplicate clarification "X or X?") when the fix is BOTH contextually required AND closely phonetically similar to the ASR words. NEVER substitute an unrelated word that does not sound similar, and NEVER invent or guess an unmentioned number or age.
+Preserve ALL genuine learner grammar/vocab errors (missing a/an, missing -s, S-V/pronoun mismatch, "My favorite is X", bare adj objects, "..." pauses, plausible word confusions). Never paraphrase or expand.
 Return JSON of changed turns only: {"corrections":[{"id":1,"text":"..."}]}"""
 
 SEQUENCE_SYSTEM_PROMPT = """English ASR post-editor for [{"id":1,"q":"optional","a":"transcript"}].
