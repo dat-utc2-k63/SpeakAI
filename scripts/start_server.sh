@@ -88,10 +88,41 @@ stop_pid_file "$RUN_DIR/web.pid"
 # ── 2. Start FastAPI AI GPU Backend (:8000) ───────────────────────────────────
 echo "[2/4] Khởi động FastAPI AI GPU Backend (${GPU_HOST_VAL}:${GPU_PORT_VAL})..."
 
-CUDA_LIB_DIRS=""
-while IFS= read -r d; do
-  [[ -d "$d" ]] && CUDA_LIB_DIRS="${CUDA_LIB_DIRS:+${CUDA_LIB_DIRS}:}${d}"
-done < <(find "$ROOT_DIR/.venv/lib" -maxdepth 4 -type d -path "*/site-packages/nvidia/*/lib" 2>/dev/null || true)
+CUDA_LIB_DIRS="$("$VENV_PY" - <<'PY' 2>/dev/null || true
+import os, site
+from pathlib import Path
+
+dirs = []
+seen = set()
+def add_dir(p):
+    if not p: return
+    s = str(p)
+    if os.path.isdir(s) and s not in seen:
+        seen.add(s)
+        dirs.append(s)
+
+for mod_name in ("nvidia.cudnn", "nvidia.cublas", "nvidia.cuda_runtime"):
+    try:
+        mod = __import__(mod_name, fromlist=["__path__"])
+        for p in getattr(mod, "__path__", []) or []:
+            add_dir(os.path.join(p, "lib"))
+    except Exception:
+        pass
+try:
+    import torch
+    t_dir = Path(torch.__file__).resolve().parent
+    add_dir(t_dir / "lib")
+    for sub in ("cudnn", "cublas", "cuda_runtime"):
+        add_dir(t_dir.parent / "nvidia" / sub / "lib")
+except Exception:
+    pass
+for root in list(site.getsitepackages()) + [site.getusersitepackages()]:
+    if not root: continue
+    for sub in ("cudnn", "cublas", "cuda_runtime"):
+        add_dir(os.path.join(root, "nvidia", sub, "lib"))
+print(":".join(dirs))
+PY
+)"
 for sys_cuda_dir in /usr/local/cuda/lib64 /usr/local/cuda-12.4/lib64; do
   [[ -d "$sys_cuda_dir" ]] && CUDA_LIB_DIRS="${CUDA_LIB_DIRS:+${CUDA_LIB_DIRS}:}${sys_cuda_dir}"
 done

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import gc
+import glob
+import inspect
 import os
 import re
+import site
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -80,6 +85,119 @@ def _resolve_whisper_model_name(model_name: Optional[str]) -> str:
 _transcriber: Optional["WhisperTranscriber"] = None
 _transcriber_error: Optional[str] = None
 _lock = threading.Lock()
+_LINUX_CUDA_LIBS_PRELOADED = False
+
+_CUDA_CUDNN_ERR_TOKENS = (
+    "cudnn",
+    "cublas",
+    "cuda",
+    "libcudnn",
+    "cannot be loaded",
+    "is not found",
+    "compute type",
+)
+
+
+def _is_cuda_cudnn_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _CUDA_CUDNN_ERR_TOKENS)
+
+
+def _preload_linux_cuda_libs(force: bool = False) -> List[str]:
+    """Discover NVIDIA cuDNN/cuBLAS/CUDA runtime libs on Linux and preload via RTLD_GLOBAL."""
+    global _LINUX_CUDA_LIBS_PRELOADED
+    if not sys.platform.startswith("linux"):
+        return []
+    if _LINUX_CUDA_LIBS_PRELOADED and not force:
+        return []
+
+    candidate_dirs: List[Path] = []
+    seen_dirs: set[str] = set()
+
+    def _add_dir(p: Optional[Union[str, Path]]) -> None:
+        if not p:
+            return
+        try:
+            resolved = str(Path(p).resolve())
+        except Exception:
+            resolved = str(p)
+        if resolved and resolved not in seen_dirs and os.path.isdir(resolved):
+            seen_dirs.add(resolved)
+            candidate_dirs.append(Path(resolved))
+
+    for mod_name in ("nvidia.cudnn", "nvidia.cublas", "nvidia.cuda_runtime"):
+        try:
+            mod = __import__(mod_name, fromlist=["__path__"])
+            for p in getattr(mod, "__path__", []) or []:
+                _add_dir(p)
+                _add_dir(Path(p) / "lib")
+            mod_file = getattr(mod, "__file__", None)
+            if mod_file:
+                _add_dir(Path(mod_file).resolve().parent / "lib")
+        except Exception:
+            pass
+
+    try:
+        torch_dir = Path(torch.__file__).resolve().parent
+        _add_dir(torch_dir / "lib")
+        for sub in ("cudnn", "cublas", "cuda_runtime"):
+            _add_dir(torch_dir.parent / "nvidia" / sub / "lib")
+    except Exception:
+        pass
+
+    site_roots: List[str] = []
+    try:
+        site_roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if user_site:
+            site_roots.append(user_site)
+    except Exception:
+        pass
+    for root_dir in site_roots:
+        for sub in ("cudnn", "cublas", "cuda_runtime"):
+            _add_dir(Path(root_dir) / "nvidia" / sub / "lib")
+
+    if candidate_dirs:
+        existing_ld = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p]
+        new_prefixes = [str(d) for d in candidate_dirs if str(d) not in existing_ld]
+        if new_prefixes:
+            os.environ["LD_LIBRARY_PATH"] = ":".join(new_prefixes + existing_ld)
+
+    rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
+    lib_order = (
+        "libcudart.so.12",
+        "libcublasLt.so.12",
+        "libcublas.so.12",
+        "libcudnn.so.9",
+        "libcudnn_ops.so.9",
+        "libcudnn_cnn.so.9",
+        "libcudnn_adv.so.9",
+        "libcudnn_graph.so.9",
+    )
+    loaded: List[str] = []
+    for lib_name in lib_order:
+        target_path: Optional[str] = None
+        for d in candidate_dirs:
+            exact = d / lib_name
+            if exact.is_file():
+                target_path = str(exact)
+                break
+            matches = sorted(glob.glob(str(d / f"{lib_name}.*")))
+            if matches:
+                target_path = matches[0]
+                break
+        if target_path:
+            try:
+                ctypes.CDLL(target_path, mode=rtld_global)
+                loaded.append(target_path)
+            except OSError:
+                pass
+
+    _LINUX_CUDA_LIBS_PRELOADED = True
+    return loaded
 
 
 def clean_whisper_hallucinations(text: str) -> str:
@@ -224,16 +342,83 @@ class WhisperTranscriber:
         is_local = os.path.isdir(self.model_name)
         fw_device = "cuda" if self.device.type == "cuda" else "cpu"
         fw_index = int(self.device.index or 0) if self.device.type == "cuda" else 0
+        self._cuda_failed: bool = False
+        self._retried_linux_preload: bool = False
+
+        if fw_device == "cuda":
+            _preload_linux_cuda_libs()
+
+        try:
+            self.model = WhisperModel(
+                self.model_name,
+                device=fw_device,
+                device_index=fw_index,
+                compute_type=self.compute_type,
+                cpu_threads=self._cpu_threads,
+                local_files_only=is_local,
+            )
+        except Exception as exc:
+            if fw_device == "cuda" and _is_cuda_cudnn_error(exc):
+                print(
+                    f"[ASR][WARN] CUDA WhisperModel init failed ({type(exc).__name__}: {exc}); falling back to CPU (int8)",
+                    flush=True,
+                )
+                self._cuda_failed = True
+                self._cuda_device = None
+                self.device = torch.device("cpu")
+                self.compute_type = "int8"
+                self.model = WhisperModel(
+                    self.model_name,
+                    device="cpu",
+                    device_index=0,
+                    compute_type="int8",
+                    cpu_threads=self._cpu_threads,
+                    local_files_only=is_local,
+                )
+            else:
+                raise
+
+        try:
+            self._transcribe_params = frozenset(inspect.signature(self.model.transcribe).parameters.keys())
+        except Exception:
+            self._transcribe_params = frozenset()
+        self._ct2_lock = threading.Lock()
+
+    def _fallback_to_cpu(self, reason: str) -> None:
+        """Switch Faster-Whisper to CPU (int8) if CUDA/cuDNN runtime fails."""
+        from faster_whisper import WhisperModel
+
+        self._cuda_failed = True
+        self._cuda_device = None
+        print(
+            f"[ASR][WARN] Switching Faster-Whisper to CPU (int8) due to CUDA/cuDNN error: {reason}",
+            flush=True,
+        )
+        old_ct2 = getattr(getattr(self, "model", None), "model", None)
+        if old_ct2 is not None:
+            try:
+                if getattr(old_ct2, "model_is_loaded", False):
+                    old_ct2.unload_model(to_cpu=False)
+            except Exception:
+                pass
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         self.model = WhisperModel(
             self.model_name,
-            device=fw_device,
-            device_index=fw_index,
-            compute_type=self.compute_type,
+            device="cpu",
+            device_index=0,
+            compute_type="int8",
             cpu_threads=self._cpu_threads,
-            local_files_only=is_local,
+            local_files_only=os.path.isdir(self.model_name),
         )
-        self._ct2_lock = threading.Lock()
+        self.device = torch.device("cpu")
+        self.compute_type = "int8"
+        try:
+            self._transcribe_params = frozenset(inspect.signature(self.model.transcribe).parameters.keys())
+        except Exception:
+            self._transcribe_params = frozenset()
 
     def ensure_loaded(self) -> None:
         """Ensure CTranslate2 model weights are loaded on its target device."""
@@ -260,9 +445,13 @@ class WhisperTranscriber:
                 return self
 
             # Target is CUDA
+            if self._cuda_failed:
+                return self
+
             if self._cuda_device is None:
                 from faster_whisper import WhisperModel
 
+                _preload_linux_cuda_libs()
                 is_local = os.path.isdir(self.model_name)
                 fw_index = int(target.index or 0)
                 self.model = WhisperModel(
@@ -377,16 +566,37 @@ class WhisperTranscriber:
                 [pad_or_trim(feat_ext(np.asarray(c, dtype=np.float32)), length=nb_frames) for c in sub],
                 axis=0,
             )
-            sv = ctranslate2.StorageView.from_array(np.ascontiguousarray(mel_batch, dtype=np.float32))
-            enc = ct2.encode(sv)
-            dl_batch = ct2.detect_language(enc)
-            gen_batch = ct2.generate(
-                enc,
-                [["<|startoftranscript|>"]] * len(sub),
-                max_length=2,
-                return_scores=False,
-                return_no_speech_prob=True,
-            )
+
+            def _run_batch_encode() -> Tuple[Any, Any]:
+                sv_loc = ctranslate2.StorageView.from_array(np.ascontiguousarray(mel_batch, dtype=np.float32))
+                enc_loc = self.model.model.encode(sv_loc)
+                dl_loc = self.model.model.detect_language(enc_loc)
+                gen_loc = self.model.model.generate(
+                    enc_loc,
+                    [["<|startoftranscript|>"]] * len(sub),
+                    max_length=2,
+                    return_scores=False,
+                    return_no_speech_prob=True,
+                )
+                return dl_loc, gen_loc
+
+            try:
+                dl_batch, gen_batch = _run_batch_encode()
+            except RuntimeError as exc:
+                if self.device.type == "cuda" and _is_cuda_cudnn_error(exc):
+                    if sys.platform.startswith("linux") and not self._retried_linux_preload:
+                        self._retried_linux_preload = True
+                        _preload_linux_cuda_libs(force=True)
+                        try:
+                            dl_batch, gen_batch = _run_batch_encode()
+                        except RuntimeError as exc2:
+                            self._fallback_to_cpu(f"{type(exc2).__name__}: {exc2}")
+                            dl_batch, gen_batch = _run_batch_encode()
+                    else:
+                        self._fallback_to_cpu(f"{type(exc).__name__}: {exc}")
+                        dl_batch, gen_batch = _run_batch_encode()
+                else:
+                    raise
 
             for pairs, gen_res in zip(dl_batch, gen_batch):
                 lang_map = {str(tok).strip("<|>").lower(): float(prob) for tok, prob in pairs}
@@ -449,6 +659,8 @@ class WhisperTranscriber:
         }
         if clean_prompt:
             trans_kw["initial_prompt"] = clean_prompt
+        if getattr(self, "_transcribe_params", None):
+            trans_kw = {k: v for k, v in trans_kw.items() if k in self._transcribe_params}
 
         def _collect_text(segs: Any) -> str:
             parts: List[str] = []
@@ -461,8 +673,37 @@ class WhisperTranscriber:
                 parts.append(stxt)
             return " ".join(parts)
 
-        segments, info = self.model.transcribe(wav_np, **trans_kw)
-        raw_text = _collect_text(segments)
+        def _exec_transcribe(kw: Dict[str, Any]) -> Tuple[str, Any]:
+            eff_kw = (
+                {k: v for k, v in kw.items() if k in self._transcribe_params}
+                if getattr(self, "_transcribe_params", None)
+                else kw
+            )
+            try:
+                segs, inf = self.model.transcribe(wav_np, **eff_kw)
+                return _collect_text(segs), inf
+            except RuntimeError as exc:
+                if self.device.type == "cuda" and _is_cuda_cudnn_error(exc):
+                    if sys.platform.startswith("linux") and not self._retried_linux_preload:
+                        self._retried_linux_preload = True
+                        _preload_linux_cuda_libs(force=True)
+                        try:
+                            segs, inf = self.model.transcribe(wav_np, **eff_kw)
+                            return _collect_text(segs), inf
+                        except RuntimeError as exc2:
+                            self._fallback_to_cpu(f"{type(exc2).__name__}: {exc2}")
+                    else:
+                        self._fallback_to_cpu(f"{type(exc).__name__}: {exc}")
+                    cpu_eff_kw = (
+                        {k: v for k, v in kw.items() if k in self._transcribe_params}
+                        if getattr(self, "_transcribe_params", None)
+                        else kw
+                    )
+                    segs, inf = self.model.transcribe(wav_np, **cpu_eff_kw)
+                    return _collect_text(segs), inf
+                raise
+
+        raw_text, info = _exec_transcribe(trans_kw)
         used_lang = getattr(info, "language", None) or language or "en"
 
         # Guard against prompt-echo hallucination using contiguous 3-gram overlap or boilerplate leaks
@@ -481,8 +722,7 @@ class WhisperTranscriber:
             )
             if looks_like_prompt_echo:
                 trans_kw.pop("initial_prompt", None)
-                segments_retry, info_retry = self.model.transcribe(wav_np, **trans_kw)
-                retry_text = _collect_text(segments_retry)
+                retry_text, info_retry = _exec_transcribe(trans_kw)
                 if clean_whisper_hallucinations(retry_text):
                     raw_text = retry_text
                     used_lang = getattr(info_retry, "language", None) or used_lang

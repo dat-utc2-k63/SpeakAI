@@ -200,26 +200,131 @@ if ! "$VENV_PY" -c "import torch, torchaudio; assert (torch.version.cuda or '').
     --retries 5 --timeout 120
 fi
 
-echo "  -> Cài đặt requirements.txt (tách riêng deepfilternet để tránh lỗi thiếu Rust)..."
+echo "  -> Cài đặt requirements.txt (giữ nguyên torch CUDA & tách deepfilternet tránh xung đột numpy/packaging)..."
 TMP_REQ="$(mktemp)"
-grep -vE '^(torch|torchaudio|deepfilternet)([><=~!]|$)' "$ROOT_DIR/requirements.txt" > "$TMP_REQ"
-"$VENV_PIP" install -r "$TMP_REQ" --retries 5 --timeout 120
+TMP_CONSTRAINTS="$(mktemp)"
+trap 'rm -f "${TMP_REQ:-}" "${TMP_CONSTRAINTS:-}"' EXIT
+
+"$VENV_PY" -c '
+import torch, torchaudio
+from pathlib import Path
+import sys
+Path(sys.argv[1]).write_text(f"torch=={torch.__version__}\ntorchaudio=={torchaudio.__version__}\n", encoding="utf-8")
+' "$TMP_CONSTRAINTS"
+
+tr -d '\r' < "$ROOT_DIR/requirements.txt" \
+  | grep -vE '^(#|$|(torch|torchaudio|deepfilternet)([><=~!]|$))' > "$TMP_REQ"
+"$VENV_PIP" install -c "$TMP_CONSTRAINTS" -r "$TMP_REQ" --retries 5 --timeout 120
 rm -f "$TMP_REQ"
 
-"$VENV_PIP" install "deepfilternet>=0.5.6" --retries 3 --timeout 60 \
-  || echo "[WARN] Bỏ qua deepfilternet (không có compiler Rust/wheel) — pipeline tự dùng noisereduce."
+echo "  -> Cài đặt deepfilternet==0.5.6 (--no-deps sau khi cài deps an toàn cho numpy>=2.0)..."
+(
+  "$VENV_PIP" install -c "$TMP_CONSTRAINTS" "appdirs>=1.4,<2.0" "loguru>=0.5" "deepfilterlib==0.5.6" --retries 3 --timeout 60 && \
+  "$VENV_PIP" install --no-deps "deepfilternet==0.5.6" --retries 3 --timeout 60
+) || echo "[WARN] Bỏ qua deepfilternet (thiếu wheel/Rust) — pipeline tự dùng noisereduce."
+rm -f "$TMP_CONSTRAINTS"
+
+echo "  -> Kiểm tra & đăng ký thư viện NVIDIA CUDA 12 / cuDNN 9 (cho faster-whisper)..."
+"$VENV_PY" - <<'PY'
+import glob, os, site, subprocess, sys
+from pathlib import Path
+
+def find_nvidia_dirs():
+    dirs = []
+    seen = set()
+    def add_dir(p):
+        if not p: return
+        s = str(p)
+        if os.path.isdir(s) and s not in seen:
+            seen.add(s)
+            dirs.append(s)
+    for mod_name in ("nvidia.cudnn", "nvidia.cublas", "nvidia.cuda_runtime"):
+        try:
+            mod = __import__(mod_name, fromlist=["__path__"])
+            for p in getattr(mod, "__path__", []) or []:
+                add_dir(p)
+                add_dir(os.path.join(p, "lib"))
+        except Exception:
+            pass
+    try:
+        import torch
+        t_dir = Path(torch.__file__).resolve().parent
+        add_dir(t_dir / "lib")
+        for sub in ("cudnn", "cublas", "cuda_runtime"):
+            add_dir(t_dir.parent / "nvidia" / sub / "lib")
+    except Exception:
+        pass
+    for root in list(site.getsitepackages()) + [site.getusersitepackages()]:
+        if not root: continue
+        for sub in ("cudnn", "cublas", "cuda_runtime"):
+            add_dir(os.path.join(root, "nvidia", sub, "lib"))
+    return dirs
+
+nv_dirs = find_nvidia_dirs()
+sys_dirs = ["/usr/lib/x86_64-linux-gnu", "/usr/local/cuda/lib64", "/usr/local/cuda-12.4/lib64"]
+has_cudnn9 = any(glob.glob(os.path.join(d, "libcudnn_ops.so.9*")) for d in nv_dirs + sys_dirs)
+has_cublas12 = any(glob.glob(os.path.join(d, "libcublas.so.12*")) for d in nv_dirs + sys_dirs)
+if not has_cudnn9 or not has_cublas12:
+    print("  -> Thiếu libcudnn_ops.so.9 / libcublas.so.12 — cài --no-deps nvidia-cudnn-cu12 nvidia-cublas-cu12...")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "nvidia-cudnn-cu12", "nvidia-cublas-cu12"], check=False)
+    nv_dirs = find_nvidia_dirs()
+
+if nv_dirs:
+    try:
+        Path("/etc/ld.so.conf.d/speakai_nvidia.conf").write_text("\n".join(nv_dirs) + "\n", encoding="utf-8")
+        subprocess.run(["ldconfig"], check=False)
+    except Exception as e:
+        print(f"  [WARN] ldconfig notice: {e}")
+
+cudnn9_found = [d for d in nv_dirs + sys_dirs if glob.glob(os.path.join(d, "libcudnn_ops.so.9*"))]
+print(f"  -> NVIDIA lib dirs ({len(nv_dirs)}) | libcudnn_ops.so.9 dirs: {cudnn9_found}")
+PY
 
 echo "  -> Tải tài nguyên spaCy & NLTK..."
-"$VENV_PY" -m spacy download en_core_web_sm
+if ! "$VENV_PY" -c "import spacy; spacy.load('en_core_web_sm')" >/dev/null 2>&1; then
+  "$VENV_PY" -m spacy download en_core_web_sm
+fi
 "$VENV_PY" -c "import nltk; [nltk.download(p, quiet=True) for p in ('punkt','punkt_tab','averaged_perceptron_tagger_eng','cmudict','stopwords')]"
 "$VENV_PY" -c "import language_tool_python; lt = language_tool_python.LanguageTool('en-US'); lt.close()" \
   || echo "[WARN] Warm cache LanguageTool thất bại lúc setup, sẽ tự tải ở lần chạy đầu tiên."
+
+echo "  -> Kiểm tra nhanh toàn bộ thư viện AI & ASR..."
+"$VENV_PY" - <<'PY'
+import importlib, sys
+required = [
+    "torch", "torchaudio", "torch_geometric", "faster_whisper", "ctranslate2",
+    "transformers", "peft", "accelerate", "huggingface_hub", "modelscope",
+    "spacy", "nltk", "wordfreq", "language_tool_python",
+    "fastapi", "uvicorn", "psycopg", "soundfile", "noisereduce", "yaml",
+]
+missing = []
+for mod in required:
+    try:
+        importlib.import_module(mod)
+    except Exception as e:
+        missing.append(f"{mod}: {e}")
+if missing:
+    print("[ERROR] Thiếu hoặc lỗi import gói:", missing, file=sys.stderr)
+    sys.exit(1)
+import spacy, torch
+spacy.load("en_core_web_sm")
+try:
+    import df.enhance  # noqa: F401
+    dfn_status = "enabled"
+except Exception as e:
+    dfn_status = f"fallback-noisereduce ({e})"
+print(f"  -> [OK] torch={torch.__version__} (cuda={torch.cuda.is_available()}) | spaCy=en_core_web_sm | DeepFilterNet={dfn_status}")
+PY
 
 # ── 5. Build Next.js Standalone Web Frontend ──────────────────────────────────
 echo "[5/7] Build Next.js production standalone..."
 pushd "$ROOT_DIR/web" >/dev/null
 export NEXT_TELEMETRY_DISABLED=1
-npm ci
+if [[ -f package-lock.json ]]; then
+  npm ci
+else
+  npm install
+fi
 npm run build
 rm -rf .next/standalone/.next/static
 mkdir -p .next/standalone/.next

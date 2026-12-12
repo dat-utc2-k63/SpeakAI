@@ -38,7 +38,11 @@ fi
 echo "[2/3] Rebuild Next.js production standalone..."
 pushd "$ROOT_DIR/web" >/dev/null
 export NEXT_TELEMETRY_DISABLED=1
-npm ci
+if [[ -f package-lock.json ]]; then
+  npm ci
+else
+  npm install
+fi
 npm run build
 rm -rf .next/standalone/.next/static
 mkdir -p .next/standalone/.next

@@ -29,15 +29,16 @@ language-tool-python>=3.4.0
 # --- Speaker Diarization (ERes2Net) & Denoise ---
 huggingface_hub>=0.23.0,<3.0
 modelscope>=1.14.0
-datasets>=5.0.0
-pyarrow>=24.0.0,<25.0.0
+datasets>=3.0.0
+pyarrow>=21.0.0
 simplejson>=3.3.0
 sortedcontainers>=1.5.9
 einops>=0.7.0
 addict>=2.4.0
-# Lưu ý: DeepFilterNet yêu cầu Rust/Cargo khi build từ source trên Python 3.12+.
-# Nếu thiếu compiler, pipeline tự fallback sang noisereduce.
-deepfilternet>=0.5.6
+# Lưu ý: deepfilternet 0.5.6 khai báo `numpy<2.0` và `packaging<24.0`, xung đột với stack hiện tại.
+# scripts/setup_ubuntu.sh cài appdirs/loguru/deepfilterlib==0.5.6 trước rồi `pip install --no-deps deepfilternet==0.5.6`.
+# Nếu không cài được (thiếu compiler Rust), pipeline tự fallback sang noisereduce.
+# deepfilternet>=0.5.6
 noisereduce>=3.0.0
 
 # --- FastAPI Backend, PostgreSQL & Configuration ---

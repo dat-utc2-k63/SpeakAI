@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -907,6 +908,8 @@ class SpeakingPipeline:
         t_asr_start = time.perf_counter()
         candidates: List[Dict[str, Any]] = []
         filtered_vi = 0
+        asr_errors = 0
+        vad_skips = 0
         is_student = str(role).lower() == "student"
 
         for seg in segments:
@@ -926,7 +929,20 @@ class SpeakingPipeline:
                 raw_tr = meta.get("raw_text", "").strip()
                 detected_lang = meta.get("language", "en")
                 is_vi_from_asr = bool(meta.get("is_vietnamese", False))
-            except Exception:
+            except ValueError as ve:
+                vad_skips += 1
+                if vad_skips == 1 and "tiếng người" not in str(ve).lower() and "rỗng" not in str(ve).lower():
+                    print(f"[{role}] [ASR VAD/Value] turn {seg.get('index')}: {ve}", flush=True)
+                continue
+            except Exception as asr_err:
+                asr_errors += 1
+                if asr_errors <= 3:
+                    print(
+                        f"[{role}] [ASR ERROR] turn {seg.get('index')} ({seg.get('path')}): {type(asr_err).__name__}: {asr_err}",
+                        flush=True,
+                    )
+                if asr_errors == 1:
+                    traceback.print_exc()
                 continue
 
             if not clean_tr and not raw_tr:
@@ -959,7 +975,10 @@ class SpeakingPipeline:
         t_asr = time.perf_counter() - t_asr_start
 
         if not candidates:
-            print(f"[{role}] Không có lượt nói hợp lệ sau ASR ({len(segments)} turn)", flush=True)
+            print(
+                f"[{role}] Không có lượt nói hợp lệ sau ASR ({len(segments)} turn | asr_errors={asr_errors}, vad_skips={vad_skips})",
+                flush=True,
+            )
             return {
                 "role": role,
                 "scored": score,
@@ -1569,6 +1588,8 @@ class SpeakingPipeline:
         t_asr_start = time.perf_counter()
         candidates: List[Dict[str, Any]] = []
         filtered_vi = 0
+        asr_errors = 0
+        vad_skips = 0
         if use_asr:
             self.ensure_stage("asr")
             for seg in segments:
@@ -1580,7 +1601,20 @@ class SpeakingPipeline:
                     raw_tr = meta.get("raw_text", "").strip()
                     detected_lang = meta.get("language", "en")
                     is_vi_from_asr = bool(meta.get("is_vietnamese", False))
-                except Exception:
+                except ValueError as ve:
+                    vad_skips += 1
+                    if vad_skips == 1 and "tiếng người" not in str(ve).lower() and "rỗng" not in str(ve).lower():
+                        print(f"[{role}] [ASR VAD/Value] turn {seg.get('index')}: {ve}", flush=True)
+                    continue
+                except Exception as asr_err:
+                    asr_errors += 1
+                    if asr_errors <= 3:
+                        print(
+                            f"[{role}] [ASR ERROR] turn {seg.get('index')} ({seg.get('path')}): {type(asr_err).__name__}: {asr_err}",
+                            flush=True,
+                        )
+                    if asr_errors == 1:
+                        traceback.print_exc()
                     continue
                 if not clean_tr and not raw_tr:
                     continue
@@ -1609,6 +1643,11 @@ class SpeakingPipeline:
                     "language": "vi" if is_vi else detected_lang,
                 })
         t_asr = time.perf_counter() - t_asr_start
+        if use_asr and not candidates:
+            print(
+                f"[{role}] Không có lượt nói hợp lệ sau ASR ({len(segments)} turn | asr_errors={asr_errors}, vad_skips={vad_skips})",
+                flush=True,
+            )
 
         # ── Step 2: Syntactic Turn Merging (clean 150ms stitching + re-ASR only) ──
         t_merge_start = time.perf_counter()
