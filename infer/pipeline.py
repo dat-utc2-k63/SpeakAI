@@ -631,7 +631,7 @@ class SpeakingPipeline:
             teacher_reference_path=teacher_reference_path,
             teacher_embedding=teacher_embedding,
             student_embedding=student_embedding,
-            apply_denoise=self.preprocess.denoise,
+            apply_denoise=bool((self.config.get("diarization") or {}).get("apply_denoise", True)),
         )
         out: Dict[str, Any] = {
             "segments": result.segments,

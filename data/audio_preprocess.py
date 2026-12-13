@@ -61,7 +61,7 @@ class PreprocessConfig:
     sample_rate: int = 16000
     peak_normalize: bool = True
     target_peak: float = 0.95
-    highpass_hz: float = 80.0
+    highpass_hz: float = 0.0
     denoise: bool = False
     denoise_prop: float = 0.75
     speech_normalize: bool = True
