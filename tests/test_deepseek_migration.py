@@ -610,6 +610,36 @@ class DeepSeekMigrationTests(unittest.TestCase):
             (6.7, 9.0, 0),
         ])
 
+    def test_audio_preprocess_disables_whisper_denoise_and_keeps_diarize_denoise(self):
+        import numpy as np
+        import torch
+        import yaml
+        from data.audio_preprocess import PreprocessConfig, preprocess_waveform
+
+        cfg = yaml.safe_load((REPO_ROOT / "configs" / "pronunciation.yaml").read_text(encoding="utf-8"))
+        self.assertFalse(cfg["audio_preprocess"]["denoise"])
+        self.assertEqual(float(cfg["audio_preprocess"]["highpass_hz"]), 0.0)
+        self.assertTrue(cfg["audio_preprocess"]["peak_normalize"])
+        self.assertTrue(cfg["diarization"]["apply_denoise"])
+
+        default_cfg = PreprocessConfig()
+        self.assertFalse(default_cfg.denoise)
+        self.assertEqual(default_cfg.highpass_hz, 0.0)
+        self.assertTrue(default_cfg.peak_normalize)
+
+        sr = 16000
+        t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+        wav = torch.from_numpy((1.07 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32))
+        loaded_cfg = PreprocessConfig.from_dict(cfg["audio_preprocess"])
+        with (
+            patch("data.audio_preprocess._denoise") as mock_denoise,
+            patch("data.audio_preprocess._highpass") as mock_highpass,
+        ):
+            out = preprocess_waveform(wav, sr, loaded_cfg)
+        mock_denoise.assert_not_called()
+        mock_highpass.assert_not_called()
+        self.assertAlmostEqual(float(out.abs().max()), 0.95, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
