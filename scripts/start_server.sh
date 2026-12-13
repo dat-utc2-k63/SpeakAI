@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ==============================================================================
 # SpeakAI-Eval — Start Native Bare-Metal Services (NO Docker, NO Systemd Req.)
-# Starts: PostgreSQL -> FastAPI AI GPU (:8000) -> Next.js Web (:3000) -> Nginx (:80)
+# Starts: PostgreSQL -> Qdrant (:6333) -> FastAPI AI GPU (:8000) -> Next.js Web (:3000) -> Nginx (:80)
 # ==============================================================================
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,6 +26,8 @@ GPU_HOST_VAL="${SPEAKAI_HOST:-127.0.0.1}"
 GPU_PORT_VAL="${SPEAKAI_PORT:-8000}"
 PG_HOST_VAL="${POSTGRES_HOST:-127.0.0.1}"
 PG_PORT_VAL="${POSTGRES_PORT:-5432}"
+QDRANT_PORT_VAL="${QDRANT_PORT:-6333}"
+QDRANT_CFG_FILE="${QDRANT_CONFIG_PATH:-/etc/speakai/qdrant.yaml}"
 
 mkdir -p "$LOG_DIR" "$RUN_DIR" "$MEDIA_DIR" "$AUDIO_TEMP"
 chmod 755 "$MEDIA_DIR" "$AUDIO_TEMP" 2>/dev/null || true
@@ -42,7 +44,7 @@ if [[ ! -f "$STANDALONE_SERVER" ]]; then
 fi
 
 # ── 1. Ensure PostgreSQL ──────────────────────────────────────────────────────
-echo "[1/4] Kiểm tra PostgreSQL (${PG_HOST_VAL}:${PG_PORT_VAL})..."
+echo "[1/5] Kiểm tra PostgreSQL (${PG_HOST_VAL}:${PG_PORT_VAL})..."
 if ! pg_isready -h "$PG_HOST_VAL" -p "$PG_PORT_VAL" >/dev/null 2>&1; then
   service postgresql start >/dev/null 2>&1 || true
   if ! pg_isready -h "$PG_HOST_VAL" -p "$PG_PORT_VAL" >/dev/null 2>&1 && command -v pg_ctlcluster >/dev/null 2>&1; then
@@ -84,9 +86,36 @@ stop_pid_file() {
 
 stop_pid_file "$RUN_DIR/backend.pid"
 stop_pid_file "$RUN_DIR/web.pid"
+stop_pid_file "$RUN_DIR/qdrant.pid"
 
-# ── 2. Start FastAPI AI GPU Backend (:8000) ───────────────────────────────────
-echo "[2/4] Khởi động FastAPI AI GPU Backend (${GPU_HOST_VAL}:${GPU_PORT_VAL})..."
+# ── 2. Start Qdrant Vector DB (127.0.0.1:6333) ────────────────────────────────
+echo "[2/5] Khởi động Qdrant Vector DB (127.0.0.1:${QDRANT_PORT_VAL})..."
+QDRANT_OK=0
+if [[ -x /usr/local/bin/qdrant && -f "$QDRANT_CFG_FILE" ]]; then
+  nohup /usr/local/bin/qdrant --config-path "$QDRANT_CFG_FILE" > "$LOG_DIR/qdrant.log" 2>&1 &
+  QDRANT_PID=$!
+  echo "$QDRANT_PID" > "$RUN_DIR/qdrant.pid"
+  for _ in $(seq 1 15); do
+    if ! kill -0 "$QDRANT_PID" 2>/dev/null; then
+      echo "[WARN] Qdrant thoát sớm (xem $LOG_DIR/qdrant.log) — RAG tạm tắt." >&2
+      rm -f "$RUN_DIR/qdrant.pid"
+      break
+    fi
+    if curl -fsS "http://127.0.0.1:${QDRANT_PORT_VAL}/readyz" >/dev/null 2>&1; then
+      QDRANT_OK=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$QDRANT_OK" -eq 1 ]]; then
+    echo "  -> Qdrant sẵn sàng (PID=${QDRANT_PID})."
+  fi
+else
+  echo "  -> [INFO] Chưa cài /usr/local/bin/qdrant hoặc thiếu $QDRANT_CFG_FILE — bỏ qua Qdrant (chạy setup_ubuntu.sh để cài)."
+fi
+
+# ── 3. Start FastAPI AI GPU Backend (:8000) ───────────────────────────────────
+echo "[3/5] Khởi động FastAPI AI GPU Backend (${GPU_HOST_VAL}:${GPU_PORT_VAL})..."
 
 CUDA_LIB_DIRS="$("$VENV_PY" - <<'PY' 2>/dev/null || true
 import os, site
@@ -138,15 +167,15 @@ nohup "$VENV_PY" -u "$ROOT_DIR/backend_api.py" > "$LOG_DIR/backend.log" 2>&1 &
 GPU_PID=$!
 echo "$GPU_PID" > "$RUN_DIR/backend.pid"
 
-# ── 3. Start Next.js Standalone Server (:3000) ────────────────────────────────
-echo "[3/4] Khởi động Next.js Standalone (${WEB_HOST_VAL}:${WEB_PORT_VAL})..."
+# ── 4. Start Next.js Standalone Server (:3000) ────────────────────────────────
+echo "[4/5] Khởi động Next.js Standalone (${WEB_HOST_VAL}:${WEB_PORT_VAL})..."
 nohup env HOSTNAME="$WEB_HOST_VAL" PORT="$WEB_PORT_VAL" NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 \
   node "$STANDALONE_SERVER" > "$LOG_DIR/web.log" 2>&1 &
 WEB_PID=$!
 echo "$WEB_PID" > "$RUN_DIR/web.pid"
 
-# ── 4. Render & Reload/Start Nginx (:80) ──────────────────────────────────────
-echo "[4/4] Cập nhật & khởi động Nginx (:80)..."
+# ── 5. Render & Reload/Start Nginx (:80) ──────────────────────────────────────
+echo "[5/5] Cập nhật & khởi động Nginx (:80)..."
 if [[ -f "$ROOT_DIR/nginx/nginx.conf" ]]; then
   python3 - "$ROOT_DIR/nginx/nginx.conf" /etc/nginx/sites-available/speakai \
     "$WEB_PORT_VAL" "$GPU_PORT_VAL" "${MEDIA_DIR%/}" <<'PY'
@@ -222,6 +251,6 @@ echo "============================================================"
 echo "  SpeakAI-Eval Bare-Metal Stack ĐANG CHẠY!"
 echo "  Public URL : ${PUBLIC_BASE_URL:-http://n2.ckey.vn:2658}"
 echo "  Local URL  : http://127.0.0.1"
-echo "  Health     : Web=${WEB_OK} | GPU=${GPU_OK} | Nginx Web=${NGINX_WEB} | Nginx GPU=${NGINX_GPU}"
-echo "  Logs       : $LOG_DIR/web.log & $LOG_DIR/backend.log"
+echo "  Health     : Web=${WEB_OK} | GPU=${GPU_OK} | Qdrant=${QDRANT_OK} | Nginx Web=${NGINX_WEB} | Nginx GPU=${NGINX_GPU}"
+echo "  Logs       : $LOG_DIR/web.log, $LOG_DIR/backend.log & $LOG_DIR/qdrant.log"
 echo "============================================================"

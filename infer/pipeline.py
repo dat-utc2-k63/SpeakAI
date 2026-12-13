@@ -937,7 +937,7 @@ class SpeakingPipeline:
             "words_detail": words_detail,
         }
 
-    def _assess_speaker_sentences(
+    def _transcribe_speaker_segments(
         self,
         *,
         output_dir: Path,
@@ -945,16 +945,11 @@ class SpeakingPipeline:
         source_audio: Union[str, Path],
         diarize_segments: list,
         use_asr: bool = True,
-        feedback: Optional[bool] = None,
-        lang: Optional[str] = None,
-        score: bool = True,
         role: Optional[str] = None,
         teacher_sentences: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
+        """Clip diarized segments -> Whisper ASR -> conversational turn merging."""
         t_role_start = time.perf_counter()
-        fb = self.enable_feedback if feedback is None else feedback
-        if not score:
-            fb = False
         role = role or speaker
         segments = self._collect_speaker_segments(
             output_dir,
@@ -967,27 +962,24 @@ class SpeakingPipeline:
         if not segments:
             print(f"[{role}] Không tách được lượt nói nào từ audio", flush=True)
             return {
-                "role": role,
-                "scored": score,
-                "sentences": [],
-                "sentence_count": 0,
-                "transcript": "",
-                "scores": {},
+                "candidates": [],
+                "segment_count": 0,
+                "t_clip": t_clip,
+                "t_asr": 0.0,
+                "t_merge": 0.0,
                 "message": f"{role}: không tách được lượt nói nào từ audio",
             }
 
         if not use_asr:
             return {
-                "role": role,
-                "scored": score,
-                "sentences": [],
-                "sentence_count": 0,
-                "transcript": "",
-                "scores": {},
+                "candidates": [],
+                "segment_count": len(segments),
+                "t_clip": t_clip,
+                "t_asr": 0.0,
+                "t_merge": 0.0,
                 "message": f"{role}: ASR bị tắt",
             }
 
-        # ── Step 1: ASR Transcription Only ──
         self.ensure_stage("asr")
         t_asr_start = time.perf_counter()
         candidates: List[Dict[str, Any]] = []
@@ -1045,6 +1037,7 @@ class SpeakingPipeline:
                 "end_sec": seg["end_sec"],
                 "duration_sec": seg.get("duration_sec", 0.0),
                 "audio": str(seg["path"]),
+                "raw_transcript": display_tr,
                 "transcript": display_tr,
                 "alt_transcript": "" if is_vi else alt_tr,
                 "is_vietnamese": is_vi,
@@ -1059,12 +1052,11 @@ class SpeakingPipeline:
                 flush=True,
             )
             return {
-                "role": role,
-                "scored": score,
-                "sentences": [],
-                "sentence_count": 0,
-                "transcript": "",
-                "scores": {},
+                "candidates": [],
+                "segment_count": len(segments),
+                "t_clip": t_clip,
+                "t_asr": t_asr,
+                "t_merge": 0.0,
                 "message": f"{role}: không có câu nói tiếng Anh hợp lệ sau nhận diện",
             }
 
@@ -1190,6 +1182,7 @@ class SpeakingPipeline:
                         m_alt = meta.get("alt_text", "").strip()
                         m_lang = meta.get("language", "en")
                         m_is_vi = bool(meta.get("is_vietnamese", False))
+                        m_disp = m_raw if m_is_vi else m_clean
 
                         curr = {
                             "index": curr["index"],
@@ -1197,7 +1190,8 @@ class SpeakingPipeline:
                             "end_sec": e_time,
                             "duration_sec": round(stitched.shape[1] / sr, 3),
                             "audio": str(comb_path),
-                            "transcript": m_raw if m_is_vi else m_clean,
+                            "raw_transcript": m_disp,
+                            "transcript": m_disp,
                             "alt_transcript": "" if m_is_vi else m_alt,
                             "is_vietnamese": m_is_vi,
                             "language": "vi" if m_is_vi else m_lang,
@@ -1212,82 +1206,127 @@ class SpeakingPipeline:
             candidates = merged_candidates
 
         t_merge = time.perf_counter() - t_merge_start
+        return {
+            "candidates": candidates,
+            "segment_count": len(segments),
+            "t_clip": t_clip,
+            "t_asr": t_asr,
+            "t_merge": t_merge,
+            "message": None,
+        }
 
-        # ── Step 3: Unified Full-Dialogue ASR Error Correction (Teacher + Student timeline) ──
-        t_asr_corr_start = time.perf_counter()
-        if is_student and candidates and self.config.get("asr_correction", {}).get("enabled", True):
-            try:
-                corrector = AsrErrorCorrector(enable_llm=True)
-                if teacher_sentences:
-                    timeline_entries: List[Dict[str, Any]] = []
-                    for idx_t, t_sent in enumerate(teacher_sentences):
-                        t_txt = (t_sent.get("transcript") or "").strip()
-                        if t_txt:
-                            timeline_entries.append({
-                                "kind": "teacher",
-                                "orig_idx": idx_t,
-                                "start_sec": float(t_sent.get("start_sec", 0.0)),
-                                "role": "teacher",
-                                "raw_transcript": t_txt,
-                                "transcript": t_txt,
-                            })
-                    for idx_s, cand in enumerate(candidates):
-                        s_txt = (cand.get("transcript") or "").strip()
-                        if s_txt:
-                            timeline_entries.append({
-                                "kind": "student",
-                                "orig_idx": idx_s,
-                                "start_sec": float(cand.get("start_sec", 0.0)),
-                                "role": "student",
-                                "raw_transcript": s_txt,
-                                "transcript": s_txt,
-                                "alt_transcript": (cand.get("alt_transcript") or "").strip(),
-                            })
-                    timeline_entries.sort(
-                        key=lambda x: (x["start_sec"], 0 if x["kind"] == "teacher" else 1)
-                    )
-                    for pos, entry in enumerate(timeline_entries, start=1):
-                        entry["turn_id"] = pos
-                    corrected_timeline = corrector.correct_turns(timeline_entries)
-                    for item in corrected_timeline:
-                        new_tr = (item.get("transcript") or "").strip()
-                        if not new_tr:
-                            continue
-                        if item.get("kind") == "teacher":
-                            t_sent = teacher_sentences[item["orig_idx"]]
-                            if new_tr != (t_sent.get("transcript") or "").strip():
-                                t_sent["transcript"] = new_tr
-                                t_sent["words_detail"] = [
-                                    {"word": w, "status": "neutral"}
-                                    for w in new_tr.split()
-                                    if w.strip()
-                                ]
-                        elif item.get("kind") == "student":
-                            candidates[item["orig_idx"]]["transcript"] = new_tr
-                else:
-                    asr_inputs = [
-                        {
-                            "turn_id": idx,
-                            "raw_transcript": cand.get("transcript", ""),
-                            "transcript": cand.get("transcript", ""),
+    def _apply_conversation_asr_correction(
+        self,
+        teacher_candidates: List[Dict[str, Any]],
+        student_candidates: List[Dict[str, Any]],
+    ) -> float:
+        """Run unified Teacher+Student ASR post-editing (with optional Qdrant RAG hints)."""
+        t_start = time.perf_counter()
+        asr_corr_cfg = self.config.get("asr_correction") or {}
+        if not student_candidates or not asr_corr_cfg.get("enabled", True):
+            return 0.0
+
+        try:
+            corrector = AsrErrorCorrector(
+                enable_llm=True,
+                rag_config=asr_corr_cfg.get("rag") or {},
+            )
+            if teacher_candidates:
+                timeline_entries: List[Dict[str, Any]] = []
+                for idx_t, t_sent in enumerate(teacher_candidates):
+                    t_txt = (t_sent.get("transcript") or "").strip()
+                    if t_txt:
+                        timeline_entries.append({
+                            "kind": "teacher",
+                            "orig_idx": idx_t,
+                            "start_sec": float(t_sent.get("start_sec", 0.0)),
+                            "role": "teacher",
+                            "raw_transcript": t_txt,
+                            "transcript": t_txt,
+                        })
+                for idx_s, cand in enumerate(student_candidates):
+                    s_txt = (cand.get("transcript") or "").strip()
+                    if s_txt:
+                        timeline_entries.append({
+                            "kind": "student",
+                            "orig_idx": idx_s,
+                            "start_sec": float(cand.get("start_sec", 0.0)),
+                            "role": "student",
+                            "raw_transcript": s_txt,
+                            "transcript": s_txt,
                             "alt_transcript": (cand.get("alt_transcript") or "").strip(),
-                        }
-                        for idx, cand in enumerate(candidates, start=1)
-                    ]
-                    corrected = corrector.correct_turns(asr_inputs)
-                    for cand, corr in zip(candidates, corrected):
-                        new_tr = (corr.get("transcript") or "").strip()
-                        if new_tr:
-                            cand["transcript"] = new_tr
-            except Exception as asr_corr_err:
-                print(f"[{role}] AsrErrorCorrector notice: {asr_corr_err}")
-        t_asr_corr = time.perf_counter() - t_asr_corr_start
+                        })
+                timeline_entries.sort(
+                    key=lambda x: (x["start_sec"], 0 if x["kind"] == "teacher" else 1)
+                )
+                for pos, entry in enumerate(timeline_entries, start=1):
+                    entry["turn_id"] = pos
+                corrected_timeline = corrector.correct_turns(timeline_entries)
+                for item in corrected_timeline:
+                    new_tr = (item.get("transcript") or "").strip()
+                    if not new_tr:
+                        continue
+                    if item.get("kind") == "teacher":
+                        t_sent = teacher_candidates[item["orig_idx"]]
+                        if new_tr != (t_sent.get("transcript") or "").strip():
+                            t_sent["transcript"] = new_tr
+                            t_sent["words_detail"] = [
+                                {"word": w, "status": "neutral"}
+                                for w in new_tr.split()
+                                if w.strip()
+                            ]
+                    elif item.get("kind") == "student":
+                        student_candidates[item["orig_idx"]]["transcript"] = new_tr
+            else:
+                asr_inputs = [
+                    {
+                        "turn_id": idx,
+                        "raw_transcript": cand.get("transcript", ""),
+                        "transcript": cand.get("transcript", ""),
+                        "alt_transcript": (cand.get("alt_transcript") or "").strip(),
+                    }
+                    for idx, cand in enumerate(student_candidates, start=1)
+                ]
+                corrected = corrector.correct_turns(asr_inputs)
+                for cand, corr in zip(student_candidates, corrected):
+                    new_tr = (corr.get("transcript") or "").strip()
+                    if new_tr:
+                        cand["transcript"] = new_tr
+        except Exception as asr_corr_err:
+            print(f"[AsrErrorCorrector] notice: {asr_corr_err}", flush=True)
+        return time.perf_counter() - t_start
 
-        # ── Step 4: Attach Cleaned Preceding Teacher Prompt Context ──
+    def _score_speaker_candidates(
+        self,
+        *,
+        candidates: List[Dict[str, Any]],
+        role: str,
+        score: bool = True,
+        lang: Optional[str] = None,
+        teacher_sentences: Optional[List[Dict[str, Any]]] = None,
+        empty_message: Optional[str] = None,
+        t_clip: float = 0.0,
+        t_asr: float = 0.0,
+        t_merge: float = 0.0,
+        t_asr_corr: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Score transcribed speaker candidates with WavLM + L2-MDD + Hybrid NLP/LLM."""
+        t_score_start = time.perf_counter()
+        if not candidates:
+            return {
+                "role": role,
+                "scored": score,
+                "sentences": [],
+                "sentence_count": 0,
+                "transcript": "",
+                "scores": {},
+                "message": empty_message or f"{role}: không có câu nói tiếng Anh hợp lệ sau nhận diện",
+            }
+
+        is_student = str(role).lower() == "student"
         if is_student:
             _attach_teacher_prompts(candidates, teacher_sentences)
 
-        # ── Step 5 + 6 (Parallelized): Run DeepSeek V4.1 Flash (deepseek-flash) LLM batch concurrently with GPU WavLM+L2-MDD ──
         elig_cfg = self.config.get("eligibility") or {}
         llm_future = None
         llm_pool = None
@@ -1314,7 +1353,8 @@ class SpeakingPipeline:
                 except Exception as llm_spawn_err:
                     print(f"[{role}] Parallel LLM spawn notice: {llm_spawn_err}", flush=True)
 
-        self.ensure_stage("score")
+        if score:
+            self.ensure_stage("score")
         t_gpu_start = time.perf_counter()
         sentences: List[Dict[str, Any]] = []
         for cand in candidates:
@@ -1384,7 +1424,6 @@ class SpeakingPipeline:
                 sentences.append(u)
         t_gpu = time.perf_counter() - t_gpu_start
 
-        # ── Step 6: Holistic FC/LR/GRA Evaluation (collect overlapped LLM + Local NLP) ──
         t_nlp_start = time.perf_counter()
         precomputed_llm = None
         if llm_future is not None:
@@ -1405,7 +1444,7 @@ class SpeakingPipeline:
             except Exception as he:
                 print(f"[{role}] Hybrid NLP/LLM scoring notice: {he}", flush=True)
         t_nlp = time.perf_counter() - t_nlp_start
-        t_role_total = time.perf_counter() - t_role_start
+        t_role_total = t_clip + t_asr + t_merge + t_asr_corr + (time.perf_counter() - t_score_start)
         print(
             f"[Perf][{role}] Clip={t_clip:.2f}s | ASR={t_asr:.2f}s | Merge={t_merge:.2f}s | "
             f"ASR-Corr={t_asr_corr:.2f}s | WavLM+L2MDD={t_gpu:.2f}s | LLM+NLP-Wait={t_nlp:.2f}s | Total={t_role_total:.2f}s",
@@ -1418,6 +1457,318 @@ class SpeakingPipeline:
             "scored": score,
             "sentences": sentences,
             **summary,
+        }
+
+    def _assess_speaker_sentences(
+        self,
+        *,
+        output_dir: Path,
+        speaker: str,
+        source_audio: Union[str, Path],
+        diarize_segments: list,
+        use_asr: bool = True,
+        feedback: Optional[bool] = None,
+        lang: Optional[str] = None,
+        score: bool = True,
+        role: Optional[str] = None,
+        teacher_sentences: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        role = role or speaker
+        prep = self._transcribe_speaker_segments(
+            output_dir=output_dir,
+            speaker=speaker,
+            source_audio=source_audio,
+            diarize_segments=diarize_segments,
+            use_asr=use_asr,
+            role=role,
+            teacher_sentences=teacher_sentences,
+        )
+        candidates = prep["candidates"]
+        if not candidates:
+            return self._score_speaker_candidates(
+                candidates=[],
+                role=role,
+                score=score,
+                lang=lang,
+                teacher_sentences=teacher_sentences,
+                empty_message=prep.get("message"),
+            )
+        t_asr_corr = 0.0
+        if str(role).lower() == "student":
+            t_asr_corr = self._apply_conversation_asr_correction(
+                teacher_sentences or [],
+                candidates,
+            )
+        return self._score_speaker_candidates(
+            candidates=candidates,
+            role=role,
+            score=score,
+            lang=lang,
+            teacher_sentences=teacher_sentences,
+            t_clip=prep["t_clip"],
+            t_asr=prep["t_asr"],
+            t_merge=prep["t_merge"],
+            t_asr_corr=t_asr_corr,
+        )
+
+    def prepare_conversation_transcript(
+        self,
+        audio: Union[str, Path],
+        *,
+        diarize_output_dir: Optional[Union[str, Path]] = None,
+        use_asr: bool = True,
+        teacher_voice: Optional[Union[str, Path]] = None,
+        teacher_embedding: Optional[Any] = None,
+        student_embedding: Optional[Any] = None,
+        score_teacher: bool = False,
+        progress_callback: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Stage 1: Diarize -> clip turns -> Whisper ASR -> Merge -> LLM + Qdrant RAG post-editing."""
+        audio = Path(audio)
+        base_dir = Path(diarize_output_dir or audio.parent / f"{audio.stem}_split")
+
+        if progress_callback:
+            progress_callback("Đang tách người nói (Teacher / Student)...")
+        t_diar_start = time.perf_counter()
+        split = self._diarize_two_speakers(
+            audio,
+            base_dir,
+            teacher_reference_path=teacher_voice,
+            teacher_embedding=teacher_embedding,
+            student_embedding=student_embedding,
+        )
+        t_diar = time.perf_counter() - t_diar_start
+
+        has_refs = (
+            teacher_voice is not None
+            or teacher_embedding is not None
+            or student_embedding is not None
+            or split.get("teacher_segments") is not None
+            or split.get("student_segments") is not None
+        )
+        if not has_refs:
+            return {
+                "mode": "diarize",
+                "has_refs": False,
+                "split": split,
+                "base_dir": str(base_dir),
+                "split_dir": str(base_dir),
+                "duration_sec": split["duration_sec"],
+                "score_teacher": score_teacher,
+                "review_turns": [],
+                "t_diar": t_diar,
+            }
+
+        teacher_dir = base_dir / "teacher_sentences"
+        student_dir = base_dir / "student_sentences"
+        teacher_segs = split.get("teacher_segments") or []
+        student_segs = split.get("student_segments") or []
+        all_segs = split.get("segments") or []
+
+        if progress_callback:
+            progress_callback("Đang nhận diện giọng nói Giáo viên (Whisper Large-v3-Turbo)...")
+        teacher_prep = self._transcribe_speaker_segments(
+            output_dir=teacher_dir,
+            speaker="Teacher",
+            source_audio=audio,
+            diarize_segments=all_segs if all_segs else teacher_segs,
+            use_asr=use_asr,
+            role="teacher",
+        )
+        teacher_cands = teacher_prep["candidates"]
+
+        if progress_callback:
+            progress_callback("Đang nhận diện giọng nói Học viên & ghép lượt hội thoại...")
+        student_prep = self._transcribe_speaker_segments(
+            output_dir=student_dir,
+            speaker="Student",
+            source_audio=audio,
+            diarize_segments=all_segs if all_segs else student_segs,
+            use_asr=use_asr,
+            role="student",
+            teacher_sentences=teacher_cands,
+        )
+        student_cands = student_prep["candidates"]
+
+        if progress_callback:
+            progress_callback("Đang hiệu đính transcript với ngữ cảnh hội thoại & Qdrant RAG...")
+        t_asr_corr = self._apply_conversation_asr_correction(teacher_cands, student_cands)
+
+        _attach_teacher_prompts(student_cands, teacher_cands)
+
+        review_turns: List[Dict[str, Any]] = []
+        for cand in teacher_cands:
+            review_turns.append({
+                "role": "teacher",
+                "index": int(cand.get("index", 0)),
+                "start_sec": float(cand.get("start_sec", 0.0)),
+                "end_sec": float(cand.get("end_sec", 0.0)),
+                "duration_sec": float(cand.get("duration_sec", 0.0)),
+                "audio": cand.get("audio"),
+                "raw_transcript": str(cand.get("raw_transcript") or cand.get("transcript") or ""),
+                "transcript": str(cand.get("transcript") or ""),
+                "teacher_prompt": None,
+                "is_vietnamese": bool(cand.get("is_vietnamese", False)),
+                "language": str(cand.get("language") or "en"),
+            })
+        for cand in student_cands:
+            review_turns.append({
+                "role": "student",
+                "index": int(cand.get("index", 0)),
+                "start_sec": float(cand.get("start_sec", 0.0)),
+                "end_sec": float(cand.get("end_sec", 0.0)),
+                "duration_sec": float(cand.get("duration_sec", 0.0)),
+                "audio": cand.get("audio"),
+                "raw_transcript": str(cand.get("raw_transcript") or cand.get("transcript") or ""),
+                "transcript": str(cand.get("transcript") or ""),
+                "teacher_prompt": cand.get("teacher_prompt"),
+                "is_vietnamese": bool(cand.get("is_vietnamese", False)),
+                "language": str(cand.get("language") or "en"),
+            })
+
+        review_turns.sort(key=lambda x: (float(x["start_sec"]), 0 if x["role"] == "teacher" else 1))
+        for pos, item in enumerate(review_turns, start=1):
+            item["turn_id"] = pos
+
+        return {
+            "mode": "teacher_student",
+            "has_refs": True,
+            "duration_sec": split["duration_sec"],
+            "split_dir": str(base_dir),
+            "score_teacher": bool(score_teacher),
+            "review_turns": review_turns,
+            "t_diar": t_diar,
+            "t_asr_corr": t_asr_corr,
+            "teacher_prep": {
+                "t_clip": teacher_prep["t_clip"],
+                "t_asr": teacher_prep["t_asr"],
+                "t_merge": teacher_prep["t_merge"],
+                "message": teacher_prep.get("message"),
+            },
+            "student_prep": {
+                "t_clip": student_prep["t_clip"],
+                "t_asr": student_prep["t_asr"],
+                "t_merge": student_prep["t_merge"],
+                "message": student_prep.get("message"),
+            },
+        }
+
+    def score_confirmed_conversation(
+        self,
+        prepared: Dict[str, Any],
+        confirmed_turns: List[Dict[str, Any]],
+        *,
+        score_teacher: Optional[bool] = None,
+        lang: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Stage 2: Score human-confirmed/edited dialogue turns (WavLM + L2-MDD + Hybrid NLP/LLM)."""
+        t_stage2_start = time.perf_counter()
+        use_score_teacher = bool(prepared.get("score_teacher", False)) if score_teacher is None else bool(score_teacher)
+
+        orig_by_id = {
+            int(t["turn_id"]): t
+            for t in (prepared.get("review_turns") or [])
+            if "turn_id" in t
+        }
+
+        teacher_candidates: List[Dict[str, Any]] = []
+        student_candidates: List[Dict[str, Any]] = []
+
+        for c_item in confirmed_turns:
+            if c_item.get("deleted"):
+                continue
+            tid = c_item.get("turn_id")
+            orig = orig_by_id.get(int(tid)) if tid is not None else None
+            if orig is None:
+                continue
+            txt = " ".join(str(c_item.get("transcript") or "").strip().split())
+            if not txt:
+                continue
+
+            role_raw = str(c_item.get("role") or orig.get("role") or "student").strip().lower()
+            role = "teacher" if role_raw in ("t", "teacher", "interviewer", "examiner") else "student"
+
+            was_edited = txt != str(orig.get("transcript") or "").strip()
+            cand = {
+                "index": int(orig.get("index", 0)),
+                "start_sec": float(orig.get("start_sec", 0.0)),
+                "end_sec": float(orig.get("end_sec", 0.0)),
+                "duration_sec": float(orig.get("duration_sec", 0.0)),
+                "audio": orig.get("audio"),
+                "raw_transcript": orig.get("raw_transcript", txt),
+                "transcript": txt,
+                "is_vietnamese": False if was_edited else bool(orig.get("is_vietnamese", False)),
+                "language": "en" if was_edited else str(orig.get("language") or "en"),
+            }
+            if role == "teacher":
+                teacher_candidates.append(cand)
+            else:
+                student_candidates.append(cand)
+
+        teacher_candidates.sort(key=lambda x: float(x["start_sec"]))
+        for idx, cand in enumerate(teacher_candidates, start=1):
+            cand["index"] = idx
+
+        student_candidates.sort(key=lambda x: float(x["start_sec"]))
+        for idx, cand in enumerate(student_candidates, start=1):
+            cand["index"] = idx
+
+        t_meta = prepared.get("teacher_prep") or {}
+        s_meta = prepared.get("student_prep") or {}
+
+        t_teach_start = time.perf_counter()
+        teacher = self._score_speaker_candidates(
+            candidates=teacher_candidates,
+            role="teacher",
+            score=use_score_teacher and len(teacher_candidates) > 0,
+            lang=lang,
+            empty_message=t_meta.get("message") or "teacher: không có lượt nói hợp lệ",
+            t_clip=float(t_meta.get("t_clip", 0.0)),
+            t_asr=float(t_meta.get("t_asr", 0.0)),
+            t_merge=float(t_meta.get("t_merge", 0.0)),
+        )
+        t_teach = time.perf_counter() - t_teach_start
+
+        t_stud_start = time.perf_counter()
+        student = self._score_speaker_candidates(
+            candidates=student_candidates,
+            role="student",
+            score=True,
+            lang=lang,
+            teacher_sentences=teacher.get("sentences", []),
+            empty_message=s_meta.get("message") or "student: không có câu nói tiếng Anh hợp lệ để chấm",
+            t_clip=float(s_meta.get("t_clip", 0.0)),
+            t_asr=float(s_meta.get("t_asr", 0.0)),
+            t_merge=float(s_meta.get("t_merge", 0.0)),
+            t_asr_corr=float(prepared.get("t_asr_corr", 0.0)),
+        )
+        t_stud = time.perf_counter() - t_stud_start
+        t_conv_total = float(prepared.get("t_diar", 0.0)) + (time.perf_counter() - t_stage2_start)
+        print(
+            f"[Perf][Conversation] Diarize={float(prepared.get('t_diar', 0.0)):.2f}s | Teacher={t_teach:.2f}s | Student={t_stud:.2f}s | Stage2+Diar={t_conv_total:.2f}s",
+            flush=True,
+        )
+
+        teacher["transcript"] = "\n".join(
+            (s.get("transcript") or "").strip()
+            for s in teacher.get("sentences", [])
+            if (s.get("transcript") or "").strip()
+        )
+        dialogue = _build_dialogue(teacher.get("sentences", []), student.get("sentences", []))
+
+        overall_tf = PronunciationScorer.generate_transformer_feedback(
+            scores_pronunciation=student.get("scores", {}),
+            errors_pronunciation=None,
+            transcript=student.get("transcript", ""),
+        )
+
+        return {
+            "mode": "teacher_student",
+            "duration_sec": prepared.get("duration_sec", 0.0),
+            "teacher": teacher,
+            "student": student,
+            "dialogue": dialogue,
+            "overall_transformer_feedback": overall_tf,
         }
 
     def assess_conversation(
@@ -1437,88 +1788,29 @@ class SpeakingPipeline:
         t_conv_start = time.perf_counter()
         fb = self.enable_feedback if feedback is None else feedback
         audio = Path(audio)
-
         base_dir = Path(diarize_output_dir or audio.parent / f"{audio.stem}_split")
-        t_diar_start = time.perf_counter()
-        split = self._diarize_two_speakers(
+
+        prepared = self.prepare_conversation_transcript(
             audio,
-            base_dir,
-            teacher_reference_path=teacher_voice,
+            diarize_output_dir=base_dir,
+            use_asr=use_asr,
+            teacher_voice=teacher_voice,
             teacher_embedding=teacher_embedding,
             student_embedding=student_embedding,
+            score_teacher=score_teacher,
         )
-        t_diar = time.perf_counter() - t_diar_start
-
-        has_refs = (
-            teacher_voice is not None
-            or teacher_embedding is not None
-            or student_embedding is not None
-            or split.get("teacher_segments") is not None
-            or split.get("student_segments") is not None
-        )
-
-        if has_refs:
-            teacher_dir = base_dir / "teacher_sentences"
-            student_dir = base_dir / "student_sentences"
-            teacher_segs = split.get("teacher_segments") or []
-            student_segs = split.get("student_segments") or []
-            
-            all_segs = split.get("segments") or []
-            
-            t_teach_start = time.perf_counter()
-            teacher = self._assess_speaker_sentences(
-                output_dir=teacher_dir,
-                speaker="Teacher",
-                source_audio=audio,
-                diarize_segments=all_segs if all_segs else teacher_segs,
-                use_asr=use_asr,
-                feedback=False,
+        if prepared.get("has_refs"):
+            res = self.score_confirmed_conversation(
+                prepared,
+                prepared.get("review_turns") or [],
+                score_teacher=score_teacher,
                 lang=lang,
-                score=score_teacher and len(teacher_segs) > 0,
-                role="teacher",
             )
-            t_teach = time.perf_counter() - t_teach_start
-            t_stud_start = time.perf_counter()
-            student = self._assess_speaker_sentences(
-                output_dir=student_dir,
-                speaker="Student",
-                source_audio=audio,
-                diarize_segments=all_segs if all_segs else student_segs,
-                use_asr=use_asr,
-                feedback=False,
-                lang=lang,
-                score=True,
-                role="student",
-                teacher_sentences=teacher.get("sentences", []),
-            )
-            t_stud = time.perf_counter() - t_stud_start
             t_conv_total = time.perf_counter() - t_conv_start
-            print(
-                f"[Perf][Conversation] Diarize={t_diar:.2f}s | Teacher={t_teach:.2f}s | Student={t_stud:.2f}s | Total={t_conv_total:.2f}s",
-                flush=True,
-            )
-            teacher["transcript"] = "\n".join(
-                (s.get("transcript") or "").strip()
-                for s in teacher.get("sentences", [])
-                if (s.get("transcript") or "").strip()
-            )
-            dialogue = _build_dialogue(teacher.get("sentences", []), student.get("sentences", []))
+            print(f"[Perf][Conversation-Total] {t_conv_total:.2f}s", flush=True)
+            return res
 
-            overall_tf = PronunciationScorer.generate_transformer_feedback(
-                scores_pronunciation=student.get("scores", {}),
-                errors_pronunciation=None,
-                transcript=student.get("transcript", ""),
-            )
-
-            return {
-                "mode": "teacher_student",
-                "duration_sec": split["duration_sec"],
-                "teacher": teacher,
-                "student": student,
-                "dialogue": dialogue,
-                "overall_transformer_feedback": overall_tf,
-            }
-
+        split = prepared["split"]
         speakers: Dict[str, Any] = {}
         for key, spk in [("A", "Speaker A"), ("B", "Speaker B")]:
             sent_dir = base_dir / f"speaker_{key}_sentences"

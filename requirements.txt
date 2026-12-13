@@ -48,3 +48,7 @@ PyYAML>=6.0.1
 python-dotenv>=1.0.0
 requests>=2.31.0
 psycopg[binary]>=3.1.0
+
+# --- Local Vector DB (Qdrant) & CPU Embeddings (VPS RAG only; do not install on local Windows) ---
+qdrant-client>=1.12.0
+fastembed>=0.4.2

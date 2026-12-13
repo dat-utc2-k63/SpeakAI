@@ -124,3 +124,12 @@ diarization:
 
 asr_correction:
   enabled: true
+  rag:
+    enabled: true
+    qdrant_url: http://127.0.0.1:6333
+    collection: speakai_asr_corrections
+    embed_model: BAAI/bge-small-en-v1.5
+    top_k_per_turn: 2
+    max_hints: 6
+    min_score: 0.72
+    timeout_sec: 1.5

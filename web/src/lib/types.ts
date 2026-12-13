@@ -163,6 +163,18 @@ export interface DialogueTurn {
   words_detail?: WordDetailItem[];
 }
 
+export interface ReviewTurn {
+  turn_id: number;
+  role: 'teacher' | 'student';
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  transcript: string;
+  raw_transcript?: string;
+  audio?: string | null;
+  deleted?: boolean;
+}
+
 export interface AssessmentResultJson {
   title?: string;
   student?: {

@@ -3,15 +3,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   BarChart3,
+  Check,
   CheckCircle2,
   CloudUpload,
+  Database,
   History,
   Loader2,
   Mic,
+  RotateCcw,
   Save,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import { getAuthHeaders } from '@/lib/auth';
 import { evaluateConversationWithAi } from '@/lib/aiEval';
@@ -53,6 +58,7 @@ import type {
   LessonRecord,
   Profile,
   PronunciationScores,
+  ReviewTurn,
 } from '@/lib/types';
 
 interface TeacherAssessViewProps {
@@ -66,6 +72,25 @@ interface TeacherAssessViewProps {
 }
 
 const HISTORY_PAGE_SIZE = 8;
+
+function formatTimeSec(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function resolvePlayableAudioUrl(rawUrl: string | null | undefined, cleanApi: string): string | undefined {
+  if (!rawUrl) return undefined;
+  if (rawUrl.startsWith('/audio/') && cleanApi) {
+    return `${cleanApi}${rawUrl}`;
+  }
+  const localMatch = rawUrl.match(/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(\/audio\/.*)$/i);
+  if (localMatch && cleanApi) {
+    return `${cleanApi}${localMatch[1]}`;
+  }
+  return rawUrl;
+}
 
 export function TeacherAssessView({
   currentUser,
@@ -166,9 +191,14 @@ export function TeacherAssessView({
   const [dragOver, setDragOver] = useState(false);
   const [selectedStudentId, setSelectedStudentId] = useState('');
   const [scoreTeacher, setScoreTeacher] = useState(false);
+  const [requireReview, setRequireReview] = useState(true);
 
   const [processing, setProcessing] = useState(false);
   const [stepLabel, setStepLabel] = useState('');
+  const [reviewTaskId, setReviewTaskId] = useState<string | null>(null);
+  const [reviewTurns, setReviewTurns] = useState<ReviewTurn[]>([]);
+  const [originalReviewMap, setOriginalReviewMap] = useState<Record<number, { role: 'teacher' | 'student'; transcript: string }>>({});
+  const [confirmingReview, setConfirmingReview] = useState(false);
   const pendingAudioFileRef = useRef<File | null>(null);
   const [analysisResult, setAnalysisResult] = useState<AssessmentResultJson | null>(null);
   const [aiEval, setAiEval] = useState<AiEvalResult | null>(null);
@@ -254,6 +284,89 @@ export function TeacherAssessView({
   );
   const studentEmb = useMemo(() => parseVoiceEmbeddings(selectedStudent), [selectedStudent]);
 
+  const finalizeScoredResult = useCallback(
+    async (gpuResult: AssessmentResultJson, ragSavedCount = 0) => {
+      if (!selectedStudent) return;
+      setStepLabel('Đang tổng hợp điểm số và nhận xét chi tiết cho Học viên...');
+      const turns: DialogueTurn[] = gpuResult.dialogue?.turns || gpuResult.turns || [];
+      const baseScores: Partial<PronunciationScores> = gpuResult.student?.scores || {
+        total: 0,
+        accuracy: 0,
+        fluency: 0,
+        prosodic: 0,
+      };
+
+      const evalRes = await evaluateConversationWithAi({
+        dialogueTurns: turns,
+        pronunciationScores: baseScores,
+        gpuUrlFallback: gpuUrl,
+      });
+
+      pendingAudioFileRef.current = audioFile;
+      setAnalysisResult(gpuResult);
+      setAiEval(evalRes);
+      setCustomTitle(`Hội thoại 1-1 · ${selectedStudent.full_name}`);
+      if (ragSavedCount > 0) {
+        showToast(
+          `Chấm điểm hoàn tất! Đã lưu ${ragSavedCount} đoạn transcript đã sửa vào Qdrant RAG.`,
+          'success',
+        );
+      } else {
+        showToast('Phân tích hội thoại & chấm điểm hoàn tất! Nhấn "Lưu vào Lịch sử" nếu muốn lưu.', 'success');
+      }
+    },
+    [audioFile, gpuUrl, selectedStudent, showToast],
+  );
+
+  const pollAssessmentUntilPauseOrDone = useCallback(
+    async (taskId: string, cleanApi: string, userRole: string) => {
+      while (true) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const pollRes = await fetch(`${cleanApi}/assess_status/${taskId}`, {
+          headers: await getAuthHeaders(userRole),
+        });
+        const pollJson = (await pollRes.json().catch(() => ({}))) as {
+          success?: boolean;
+          error?: string;
+          detail?: string;
+          data?: {
+            status?: string;
+            step?: string;
+            result?: AssessmentResultJson;
+            review_turns?: ReviewTurn[];
+            rag_saved_count?: number;
+            error?: string;
+          };
+        };
+        if (!pollRes.ok || !pollJson.success) {
+          throw new Error(pollJson.error || pollJson.detail || 'Lỗi kiểm tra tiến độ chấm bài');
+        }
+        const task = pollJson.data || {};
+        if (task.step) setStepLabel(formatFriendlyStep(task.step));
+        if (task.status === 'awaiting_review' && Array.isArray(task.review_turns)) {
+          return {
+            kind: 'awaiting_review' as const,
+            reviewTurns: task.review_turns,
+          };
+        }
+        if (task.status === 'completed' && task.result) {
+          return {
+            kind: 'completed' as const,
+            result: task.result,
+            ragSavedCount: Number(task.rag_saved_count || 0),
+          };
+        }
+        if (task.status === 'error') {
+          throw new Error(task.error || 'Không thể xử lý bản ghi âm. Vui lòng thử lại.');
+        }
+        if (task.status === 'cancelled') {
+          throw new Error('Tác vụ đã bị hủy.');
+        }
+      }
+    },
+    [],
+  );
+
   const handleRunAssessment = async () => {
     if (!gpuUrl.trim()) {
       showToast('Hệ thống chấm điểm hiện chưa sẵn sàng. Vui lòng thử lại sau.', 'danger');
@@ -272,8 +385,11 @@ export function TeacherAssessView({
       return;
     }
 
-    pendingAudioFileRef.current = null;
+    pendingAudioFileRef.current = audioFile;
     setProcessing(true);
+    setReviewTaskId(null);
+    setReviewTurns([]);
+    setOriginalReviewMap({});
     setAnalysisResult(null);
     setAiEval(null);
     setSpeakerView('student');
@@ -285,6 +401,7 @@ export function TeacherAssessView({
       formData.append('teacher_embeddings_json', JSON.stringify(teacherEmb));
       formData.append('student_embeddings_json', JSON.stringify(studentEmb));
       formData.append('score_teacher', scoreTeacher ? 'true' : 'false');
+      formData.append('require_review', requireReview ? 'true' : 'false');
 
       const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
       const userRole = currentUser?.role || 'teacher';
@@ -307,57 +424,130 @@ export function TeacherAssessView({
       }
 
       const taskId = startJson.task_id;
-      let gpuResult: AssessmentResultJson | null = null;
-      while (true) {
-        await new Promise((r) => setTimeout(r, 2000));
-        const pollRes = await fetch(`${cleanApi}/assess_status/${taskId}`, {
-          headers: await getAuthHeaders(userRole),
+      const pollOutcome = await pollAssessmentUntilPauseOrDone(taskId, cleanApi, userRole);
+
+      if (pollOutcome.kind === 'awaiting_review') {
+        const origMap: Record<number, { role: 'teacher' | 'student'; transcript: string }> = {};
+        const editableTurns: ReviewTurn[] = pollOutcome.reviewTurns.map((t) => {
+          const normRole = t.role === 'teacher' ? 'teacher' : 'student';
+          origMap[t.turn_id] = { role: normRole, transcript: t.transcript || '' };
+          return {
+            ...t,
+            role: normRole,
+            transcript: t.transcript || '',
+            deleted: false,
+          };
         });
-        const pollJson = (await pollRes.json().catch(() => ({}))) as {
-          success?: boolean;
-          error?: string;
-          detail?: string;
-          data?: { status?: string; step?: string; result?: AssessmentResultJson; error?: string };
-        };
-        if (!pollRes.ok || !pollJson.success) {
-          throw new Error(pollJson.error || pollJson.detail || 'Lỗi kiểm tra tiến độ chấm bài');
-        }
-        const task = pollJson.data || {};
-        if (task.step) setStepLabel(formatFriendlyStep(task.step));
-        if (task.status === 'completed' && task.result) {
-          gpuResult = task.result;
-          break;
-        }
-        if (task.status === 'error') {
-          throw new Error(task.error || 'Không thể xử lý bản ghi âm. Vui lòng thử lại.');
-        }
+        setReviewTaskId(taskId);
+        setReviewTurns(editableTurns);
+        setOriginalReviewMap(origMap);
+        showToast(
+          `Đã nhận diện ${editableTurns.length} lượt nói. Vui lòng kiểm tra & sửa transcript nếu cần rồi bấm "Xác nhận & Chấm điểm".`,
+          'info',
+        );
+        return;
       }
 
-      setStepLabel('Đang tổng hợp điểm số và nhận xét chi tiết cho Học viên...');
-      const turns: DialogueTurn[] = gpuResult.dialogue?.turns || gpuResult.turns || [];
-      const baseScores: Partial<PronunciationScores> = gpuResult.student?.scores || {
-        total: 0,
-        accuracy: 0,
-        fluency: 0,
-        prosodic: 0,
-      };
-
-      const evalRes = await evaluateConversationWithAi({
-        dialogueTurns: turns,
-        pronunciationScores: baseScores,
-        gpuUrlFallback: gpuUrl,
-      });
-
-      pendingAudioFileRef.current = audioFile;
-      setAnalysisResult(gpuResult);
-      setAiEval(evalRes);
-      setCustomTitle(`Hội thoại 1-1 · ${selectedStudent.full_name}`);
-      showToast('Phân tích hội thoại & chấm điểm hoàn tất! Nhấn "Lưu vào Lịch sử" nếu muốn lưu.', 'success');
+      await finalizeScoredResult(pollOutcome.result, pollOutcome.ragSavedCount);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Lỗi chấm hội thoại', 'danger');
     } finally {
       setProcessing(false);
     }
+  };
+
+  const handleUpdateReviewTurn = (turnId: number, patch: Partial<ReviewTurn>) => {
+    setReviewTurns((prev) => prev.map((t) => (t.turn_id === turnId ? { ...t, ...patch } : t)));
+  };
+
+  const handleResetReviewTurn = (turnId: number) => {
+    const orig = originalReviewMap[turnId];
+    if (!orig) return;
+    handleUpdateReviewTurn(turnId, {
+      role: orig.role,
+      transcript: orig.transcript,
+      deleted: false,
+    });
+  };
+
+  const handleConfirmReview = async () => {
+    if (!reviewTaskId || confirmingReview) return;
+    const activeTurns = reviewTurns.filter((t) => !t.deleted && t.transcript.trim().length > 0);
+    if (activeTurns.length === 0) {
+      showToast('Cần giữ lại ít nhất 1 lượt nói có nội dung để chấm điểm.', 'danger');
+      return;
+    }
+
+    const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
+    const userRole = currentUser?.role || 'teacher';
+    const currentTaskId = reviewTaskId;
+
+    setConfirmingReview(true);
+    setProcessing(true);
+    setStepLabel('Đang lưu các đoạn transcript đã sửa vào RAG và bắt đầu chấm điểm...');
+
+    try {
+      const confirmRes = await fetch(`${cleanApi}/assess_confirm/${currentTaskId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(await getAuthHeaders(userRole)),
+        },
+        body: JSON.stringify({
+          turns: reviewTurns.map((t) => ({
+            turn_id: t.turn_id,
+            role: t.role,
+            transcript: t.transcript,
+            deleted: Boolean(t.deleted),
+          })),
+        }),
+      });
+
+      const confirmJson = (await confirmRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        rag_saved_count?: number;
+        error?: string;
+        detail?: string;
+      };
+      if (!confirmRes.ok || !confirmJson.success) {
+        throw new Error(confirmJson.error || confirmJson.detail || 'Không thể xác nhận transcript để chấm điểm.');
+      }
+
+      const ragSavedInitial = Number(confirmJson.rag_saved_count || 0);
+      setReviewTaskId(null);
+      setReviewTurns([]);
+      setOriginalReviewMap({});
+
+      const pollOutcome = await pollAssessmentUntilPauseOrDone(currentTaskId, cleanApi, userRole);
+      if (pollOutcome.kind === 'completed') {
+        await finalizeScoredResult(
+          pollOutcome.result,
+          Math.max(ragSavedInitial, pollOutcome.ragSavedCount),
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Lỗi xác nhận transcript', 'danger');
+    } finally {
+      setConfirmingReview(false);
+      setProcessing(false);
+    }
+  };
+
+  const handleCancelReview = async () => {
+    const taskIdToCancel = reviewTaskId;
+    setReviewTaskId(null);
+    setReviewTurns([]);
+    setOriginalReviewMap({});
+    setStepLabel('');
+    if (taskIdToCancel && gpuUrl.trim()) {
+      const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
+      const userRole = currentUser?.role || 'teacher';
+      fetch(`${cleanApi}/assess_cancel/${taskIdToCancel}`, {
+        method: 'POST',
+        headers: await getAuthHeaders(userRole),
+      }).catch(() => undefined);
+    }
+    showToast('Đã hủy phiên duyệt transcript.', 'info');
   };
 
   const handleSaveAssessment = async () => {
@@ -510,6 +700,31 @@ export function TeacherAssessView({
     () => analysisResult?.dialogue?.turns || analysisResult?.turns || [],
     [analysisResult],
   );
+
+  const reviewStats = useMemo(() => {
+    let editedCount = 0;
+    let roleChangedCount = 0;
+    let deletedCount = 0;
+    for (const t of reviewTurns) {
+      if (t.deleted) {
+        deletedCount += 1;
+        continue;
+      }
+      const orig = originalReviewMap[t.turn_id];
+      if (!orig) continue;
+      if (orig.transcript.trim() !== t.transcript.trim()) editedCount += 1;
+      if (orig.role !== t.role) roleChangedCount += 1;
+    }
+    return {
+      total: reviewTurns.length,
+      active: reviewTurns.length - deletedCount,
+      editedCount,
+      roleChangedCount,
+      deletedCount,
+    };
+  }, [reviewTurns, originalReviewMap]);
+
+  const cleanApiBase = useMemo(() => gpuUrl.trim().replace(/\/+$/, ''), [gpuUrl]);
 
   return (
     <div className="space-y-6">
@@ -717,9 +932,21 @@ export function TeacherAssessView({
                 <span>Chấm thêm điểm phát âm cho lượt nói của Giáo viên (tùy chọn)</span>
               </label>
 
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-blue-200 bg-blue-50/60 p-3.5 text-xs font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={requireReview}
+                  onChange={(e) => setRequireReview(e.target.checked)}
+                  className="h-4 w-4 rounded accent-blue-600"
+                />
+                <span>
+                  Duyệt &amp; sửa transcript trước khi chấm điểm (lượt đã sửa sẽ được lưu vào Qdrant RAG)
+                </span>
+              </label>
+
               <button
                 type="button"
-                disabled={processing || !audioFile || !teacherEmb || !studentEmb}
+                disabled={processing || confirmingReview || !audioFile || !teacherEmb || !studentEmb}
                 onClick={handleRunAssessment}
                 className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-5 py-3 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45 transition-colors duration-150"
               >
@@ -742,6 +969,176 @@ export function TeacherAssessView({
             <div className="section-card flex items-center gap-3 border-blue-200 bg-blue-50/75">
               <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
               <div className="text-sm font-medium text-slate-800">{stepLabel}</div>
+            </div>
+          )}
+
+          {reviewTaskId && reviewTurns.length > 0 && !processing && (
+            <div className="section-card space-y-4 border-2 border-blue-200 bg-white">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Database className="h-5 w-5 text-blue-600" />
+                    <h3 className="text-base font-bold text-slate-900">
+                      Duyệt &amp; Chỉnh sửa Transcript trước khi chấm điểm
+                    </h3>
+                    <span className="rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700">
+                      {reviewStats.active}/{reviewStats.total} lượt hợp lệ
+                    </span>
+                    {reviewStats.editedCount > 0 && (
+                      <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
+                        {reviewStats.editedCount} lượt đã sửa (sẽ lưu Qdrant RAG)
+                      </span>
+                    )}
+                    {reviewStats.deletedCount > 0 && (
+                      <span className="rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700">
+                        Đã ẩn {reviewStats.deletedCount} lượt
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Nghe lại từng đoạn âm thanh, chỉnh sửa nội dung sai sót, đổi vai Giáo viên/Học viên hoặc xóa lượt nhiễu. Các đoạn được sửa nội dung sẽ tự động nạp vào bộ nhớ Vector Qdrant để cải thiện các lần nhận diện sau.
+                  </p>
+                </div>
+              </div>
+
+              <div className="max-h-[540px] space-y-3 overflow-y-auto pr-1">
+                {reviewTurns.map((turn, idx) => {
+                  const isTeacher = turn.role === 'teacher';
+                  const orig = originalReviewMap[turn.turn_id];
+                  const textModified = Boolean(orig && orig.transcript.trim() !== turn.transcript.trim());
+                  const roleModified = Boolean(orig && orig.role !== turn.role);
+                  const isModified = textModified || roleModified || Boolean(turn.deleted);
+                  const audioSrc = resolvePlayableAudioUrl(turn.audio, cleanApiBase);
+
+                  return (
+                    <div
+                      key={turn.turn_id}
+                      className={`rounded-2xl border p-3.5 transition ${
+                        turn.deleted
+                          ? 'border-slate-200 bg-slate-100/70 opacity-60'
+                          : isTeacher
+                            ? 'border-blue-200 bg-blue-50/40'
+                            : 'border-sky-200 bg-white'
+                      }`}
+                    >
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-slate-400">#{idx + 1}</span>
+                          <button
+                            type="button"
+                            disabled={Boolean(turn.deleted)}
+                            onClick={() =>
+                              handleUpdateReviewTurn(turn.turn_id, {
+                                role: isTeacher ? 'student' : 'teacher',
+                              })
+                            }
+                            title="Bấm để đổi vai Giáo viên / Học viên"
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-bold transition disabled:cursor-not-allowed ${
+                              isTeacher
+                                ? 'border-blue-300 bg-blue-100 text-blue-800 hover:bg-blue-200/70'
+                                : 'border-emerald-300 bg-emerald-100 text-emerald-800 hover:bg-emerald-200/70'
+                            }`}
+                          >
+                            <ArrowLeftRight className="h-3 w-3" />
+                            {isTeacher ? 'Giáo viên (T)' : 'Học viên (S)'}
+                          </button>
+
+                          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600">
+                            {formatTimeSec(turn.start_sec)} – {formatTimeSec(turn.end_sec)}
+                          </span>
+
+                          {textModified && !turn.deleted && (
+                            <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                              Đã sửa · RAG
+                            </span>
+                          )}
+                          {roleModified && !turn.deleted && (
+                            <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">
+                              Đổi vai
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {isModified && (
+                            <button
+                              type="button"
+                              onClick={() => handleResetReviewTurn(turn.turn_id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Hoàn tác
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleUpdateReviewTurn(turn.turn_id, { deleted: !turn.deleted })
+                            }
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                              turn.deleted
+                                ? 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                                : 'border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100'
+                            }`}
+                          >
+                            {turn.deleted ? (
+                              <>
+                                <RotateCcw className="h-3 w-3" />
+                                Khôi phục
+                              </>
+                            ) : (
+                              <>
+                                <Trash2 className="h-3 w-3" />
+                                Xóa lượt
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {audioSrc && (
+                        <audio controls preload="none" src={audioSrc} className="mb-2.5 h-8 w-full" />
+                      )}
+
+                      <textarea
+                        rows={2}
+                        disabled={Boolean(turn.deleted)}
+                        value={turn.transcript}
+                        onChange={(e) =>
+                          handleUpdateReviewTurn(turn.turn_id, { transcript: e.target.value })
+                        }
+                        placeholder="Nhập nội dung transcript..."
+                        className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-3 border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  disabled={confirmingReview}
+                  onClick={handleCancelReview}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <X className="h-4 w-4" />
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  disabled={confirmingReview || reviewStats.active === 0}
+                  onClick={handleConfirmReview}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {confirmingReview ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Check className="h-4 w-4" />
+                  )}
+                  Xác nhận &amp; Chấm điểm
+                </button>
+              </div>
             </div>
           )}
 

@@ -49,6 +49,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from env_config import (
     DEFAULT_LLM_ENDPOINT,
@@ -63,6 +64,7 @@ load_project_env()
 
 AUDIO_TEMP_DIR = os.getenv("SPEAKAI_AUDIO_TEMP_DIR") or str(Path(tempfile.gettempdir()) / "SpeakAI_Audio")
 MAX_TASK_HISTORY = 100
+REVIEW_TASK_TTL_SEC = 7200
 LOCAL_API_URL = (os.getenv("SPEAKAI_API_URL") or "http://127.0.0.1:8000").strip().rstrip("/") or "http://127.0.0.1:8000"
 
 
@@ -306,16 +308,31 @@ def _convert_to_wav_16k(src_path: str | Path, dst_path: str | Path) -> None:
 
 
 def _prune_old_tasks() -> None:
-    """Keep task registry bounded by evicting oldest completed/error entries."""
+    """Expire stale awaiting_review tasks and evict oldest finished entries when exceeding MAX_TASK_HISTORY."""
+    now = time.time()
+    dirs_to_cleanup: list[str] = []
     with _tasks_lock:
-        if len(tasks) <= MAX_TASK_HISTORY:
-            return
-        finished = [
-            tid for tid, t in tasks.items() if t.get("status") in ("completed", "error")
+        expired_review_ids = [
+            tid for tid, t in tasks.items()
+            if t.get("status") == "awaiting_review"
+            and (now - float((t.get("_review_state") or {}).get("created_at") or now)) > REVIEW_TASK_TTL_SEC
         ]
-        excess = len(tasks) - MAX_TASK_HISTORY
-        for tid in finished[:excess]:
-            tasks.pop(tid, None)
+        for tid in expired_review_ids:
+            expired_task = tasks.pop(tid, None) or {}
+            split_dir = ((expired_task.get("_review_state") or {}).get("prepared") or {}).get("split_dir")
+            if split_dir:
+                dirs_to_cleanup.append(str(split_dir))
+
+        if len(tasks) > MAX_TASK_HISTORY:
+            finished = [
+                tid for tid, t in tasks.items() if t.get("status") in ("completed", "error", "cancelled")
+            ]
+            excess = len(tasks) - MAX_TASK_HISTORY
+            for tid in finished[:excess]:
+                tasks.pop(tid, None)
+
+    for d in dirs_to_cleanup:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def _parse_bool_flag(val: object, *, default: bool = False) -> bool:
@@ -420,6 +437,7 @@ def _enqueue_assessment(
     diarize: bool = True,
     reference_text: Optional[str] = None,
     task_type: Optional[str] = None,
+    require_review: bool = False,
 ) -> JSONResponse:
     task_id = str(uuid.uuid4())
     with _tasks_lock:
@@ -459,6 +477,7 @@ def _enqueue_assessment(
         diarize,
         reference_text,
         task_type,
+        require_review,
     )
     return JSONResponse({"success": True, "task_id": task_id})
 
@@ -532,6 +551,7 @@ def assess_start_api(
     teacher_embeddings_json: str = Form("[]"),
     student_embeddings_json: str = Form("[]"),
     score_teacher: bool = Form(False),
+    require_review: bool = Form(False),
     user: dict = Depends(require_active_user),
 ):
     if user.get("role") not in ("teacher", "admin", "authenticated"):
@@ -551,6 +571,7 @@ def assess_start_api(
             student_embeddings_json=student_embeddings_json,
             score_teacher=_parse_bool_flag(score_teacher, default=False),
             diarize=True,
+            require_review=_parse_bool_flag(require_review, default=False),
         )
     except Exception as e:
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -693,6 +714,84 @@ def _sanitize_assessment_result(raw_result: Dict[str, Any], public_url: Optional
     return out
 
 
+class ConfirmedReviewTurn(BaseModel):
+    turn_id: int
+    role: str = "student"
+    transcript: str = ""
+    deleted: bool = False
+
+
+class ConfirmAssessmentRequest(BaseModel):
+    turns: list[ConfirmedReviewTurn]
+
+
+def _sanitize_review_turns(review_turns: list[dict], public_url: Optional[str]) -> list[dict]:
+    """Strip internal disk paths and return frontend-safe review turns with playable audio URLs."""
+    sanitized: list[dict] = []
+    for t in review_turns or []:
+        role_raw = str(t.get("role") or "student").strip().lower()
+        role = "teacher" if role_raw in ("t", "teacher", "interviewer", "examiner") else "student"
+        row: dict = {
+            "turn_id": int(t.get("turn_id", 0)),
+            "role": role,
+            "start_sec": round(float(t.get("start_sec") or 0.0), 3),
+            "end_sec": round(float(t.get("end_sec") or 0.0), 3),
+            "duration_sec": round(float(t.get("duration_sec") or 0.0), 3),
+            "transcript": str(t.get("transcript") or ""),
+            "raw_transcript": str(t.get("raw_transcript") or t.get("transcript") or ""),
+        }
+        audio_url = _path_to_public_url(t.get("audio"), public_url)
+        if audio_url:
+            row["audio"] = audio_url
+        sanitized.append(row)
+    return sanitized
+
+
+def _extract_rag_correction_records(
+    orig_turns: list[dict],
+    confirmed_turns: list[dict],
+) -> list[dict]:
+    """Build Qdrant correction records only for turns whose transcript text was meaningfully edited."""
+    from infer.rag_store import is_meaningful_edit
+
+    orig_by_id = {int(t["turn_id"]): t for t in (orig_turns or []) if "turn_id" in t}
+    records: list[dict] = []
+    last_teacher_q = ""
+
+    for c_item in confirmed_turns or []:
+        if c_item.get("deleted"):
+            continue
+        tid = c_item.get("turn_id")
+        if tid is None:
+            continue
+        orig = orig_by_id.get(int(tid))
+        if orig is None:
+            continue
+        conf_text = " ".join(str(c_item.get("transcript") or "").strip().split())
+        if not conf_text:
+            continue
+
+        role_raw = str(c_item.get("role") or orig.get("role") or "student").strip().lower()
+        conf_role = "teacher" if role_raw in ("t", "teacher", "interviewer", "examiner") else "student"
+
+        orig_text = " ".join(str(orig.get("transcript") or "").strip().split())
+        if is_meaningful_edit(orig_text, conf_text):
+            tp = ""
+            if conf_role == "student":
+                tp = last_teacher_q or str(orig.get("teacher_prompt") or "").strip()
+            records.append({
+                "teacher_prompt": tp,
+                "asr_before": orig_text,
+                "human_after": conf_text,
+                "role": conf_role,
+            })
+
+        if conf_role == "teacher":
+            last_teacher_q = conf_text
+
+    return records
+
+
 def process_assessment(
     task_id: str,
     conv_path: str,
@@ -702,6 +801,7 @@ def process_assessment(
     diarize: bool = True,
     reference_text: Optional[str] = None,
     task_type: Optional[str] = None,
+    require_review: bool = False,
 ):
     global _gpu_active_task, _gpu_queue_count
     task_start_time = time.time()
@@ -731,6 +831,47 @@ def process_assessment(
                 conv_path,
                 reference_text=reference_text,
                 task_type=task_type,
+            )
+        elif require_review:
+            tasks[task_id]["step"] = "Đang phân tích embeddings..."
+            teacher_emb = _parse_embedding_json(teacher_embeddings_json)
+            student_emb = _parse_embedding_json(student_embeddings_json)
+
+            prepared = pipe.prepare_conversation_transcript(
+                conv_path,
+                teacher_embedding=teacher_emb,
+                student_embedding=student_emb,
+                score_teacher=score_teacher,
+                progress_callback=lambda msg: tasks[task_id].update({"step": msg}),
+            )
+            if prepared.get("has_refs") and (prepared.get("review_turns") or []):
+                stage1_time = time.time() - task_start_time
+                sanitized_turns = _sanitize_review_turns(prepared["review_turns"], PUBLIC_URL)
+                with _tasks_lock:
+                    tasks[task_id]["_review_state"] = {
+                        "prepared": prepared,
+                        "score_teacher": score_teacher,
+                        "created_at": time.time(),
+                        "stage1_time_sec": round(stage1_time, 2),
+                    }
+                    tasks[task_id]["review_turns"] = sanitized_turns
+                    tasks[task_id]["duration_sec"] = round(float(prepared.get("duration_sec") or 0.0), 2)
+                    tasks[task_id]["processing_time_sec"] = round(stage1_time, 2)
+                    tasks[task_id]["step"] = (
+                        f"Đã nhận diện {len(sanitized_turns)} lượt nói ({stage1_time:.1f}s). "
+                        "Vui lòng duyệt & xác nhận transcript trước khi chấm điểm."
+                    )
+                    tasks[task_id]["status"] = "awaiting_review"
+                print(
+                    f"[Perf] Task {task_id[:8]} Stage 1 hoan tat ({stage1_time:.1f}s, {len(sanitized_turns)} turns) -> awaiting_review"
+                )
+                return
+
+            raw_result = pipe.assess_conversation(
+                conv_path,
+                teacher_embedding=teacher_emb,
+                student_embedding=student_emb,
+                score_teacher=score_teacher,
             )
         else:
             tasks[task_id]["step"] = "Đang phân tích embeddings..."
@@ -781,6 +922,164 @@ def process_assessment(
             pass
 
 
+def process_confirmed_assessment(
+    task_id: str,
+    review_state: Dict[str, Any],
+    confirmed_turns: list[dict],
+):
+    """Stage 2 background worker after teacher confirms/edits transcript."""
+    global _gpu_active_task, _gpu_queue_count
+    stage2_start_time = time.time()
+
+    _gpu_queue_count += 1
+    queue_pos = _gpu_queue_count
+    if not _gpu_semaphore.acquire(blocking=False):
+        tasks[task_id]["step"] = f"Đang chờ GPU chấm điểm (vị trí {queue_pos} trong hàng đợi)..."
+        _gpu_semaphore.acquire()
+    _gpu_active_task = task_id
+    _gpu_queue_count = max(0, _gpu_queue_count - 1)
+
+    pipe = None
+    try:
+        pipe = _get_runtime_pipeline()
+        tasks[task_id]["step"] = "Đang chấm điểm phát âm & đánh giá hội thoại từ transcript đã xác nhận..."
+        raw_result = pipe.score_confirmed_conversation(
+            review_state["prepared"],
+            confirmed_turns,
+            score_teacher=bool(review_state.get("score_teacher", False)),
+        )
+        clean_result = _sanitize_assessment_result(raw_result, PUBLIC_URL)
+
+        stage2_time = time.time() - stage2_start_time
+        stage1_time = float(review_state.get("stage1_time_sec") or 0.0)
+        total_time = stage1_time + stage2_time
+
+        tasks[task_id]["result"] = clean_result
+        tasks[task_id]["step"] = f"Hoàn tất chấm điểm sau duyệt transcript ({stage2_time:.1f}s)."
+        tasks[task_id]["processing_time_sec"] = round(total_time, 2)
+        tasks[task_id]["status"] = "completed"
+        print(f"[Perf] Task {task_id[:8]} Stage 2 hoan tat trong {stage2_time:.1f}s (total compute {total_time:.1f}s)")
+    except Exception as e:
+        print(f"API Stage 2 Error in task {task_id}: {e}")
+        traceback.print_exc()
+        tasks[task_id]["status"] = "error"
+        tasks[task_id]["error"] = str(e)
+    finally:
+        if pipe is not None:
+            pipe.ensure_stage("idle")
+        _gpu_active_task = None
+        _gpu_semaphore.release()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+@app.post("/assess_confirm/{task_id}")
+def assess_confirm_api(
+    task_id: str,
+    body: ConfirmAssessmentRequest,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(require_active_user),
+):
+    if user.get("role") not in ("teacher", "admin", "authenticated"):
+        return JSONResponse(
+            {"success": False, "error": "Chỉ Giáo viên hoặc Quản trị viên mới được xác nhận chấm điểm."},
+            status_code=403,
+        )
+
+    confirmed_dicts = [t.model_dump() for t in (body.turns or [])]
+    active_count = sum(
+        1 for t in confirmed_dicts
+        if not t.get("deleted") and str(t.get("transcript") or "").strip()
+    )
+    if active_count == 0:
+        return JSONResponse(
+            {"success": False, "error": "Cần giữ lại ít nhất 1 lượt nói có nội dung để chấm điểm."},
+            status_code=400,
+        )
+
+    with _tasks_lock:
+        task = tasks.get(task_id)
+        if task is None:
+            return JSONResponse({"success": False, "error": "Task not found"}, status_code=404)
+        owner_id = task.get("owner_id")
+        if owner_id and owner_id != user["id"] and user.get("role") != "admin":
+            return JSONResponse({"success": False, "error": "Bạn không có quyền xác nhận bài chấm của người khác."}, status_code=403)
+        if task.get("status") != "awaiting_review":
+            return JSONResponse(
+                {"success": False, "error": f"Tác vụ không ở trạng thái chờ duyệt (status={task.get('status')})."},
+                status_code=409,
+            )
+        review_state = task.pop("_review_state", None)
+        if not review_state or "prepared" not in review_state:
+            return JSONResponse({"success": False, "error": "Thiếu dữ liệu transcript tạm thời để tiếp tục."}, status_code=409)
+        task.pop("review_turns", None)
+        task["status"] = "processing"
+        task["step"] = "Đã xác nhận transcript. Đang chuẩn bị chấm điểm phát âm..."
+
+    orig_turns = (review_state.get("prepared") or {}).get("review_turns") or []
+    rag_records = _extract_rag_correction_records(orig_turns, confirmed_dicts)
+    rag_saved_count = 0
+    if rag_records:
+        try:
+            from infer.rag_store import get_rag_store
+
+            rag_saved_count = get_rag_store().upsert_corrections(rag_records)
+        except Exception as rag_err:
+            print(f"[RAG] Upsert warning for task {task_id[:8]}: {rag_err}", flush=True)
+
+    with _tasks_lock:
+        if task_id in tasks:
+            tasks[task_id]["rag_saved_count"] = rag_saved_count
+            tasks[task_id]["edited_turns_count"] = len(rag_records)
+
+    background_tasks.add_task(
+        process_confirmed_assessment,
+        task_id,
+        review_state,
+        confirmed_dicts,
+    )
+    return JSONResponse({
+        "success": True,
+        "task_id": task_id,
+        "edited_turns_count": len(rag_records),
+        "rag_saved_count": rag_saved_count,
+    })
+
+
+@app.post("/assess_cancel/{task_id}")
+def assess_cancel_api(
+    task_id: str,
+    user: dict = Depends(require_active_user),
+):
+    if user.get("role") not in ("teacher", "admin", "authenticated"):
+        return JSONResponse({"success": False, "error": "Không có quyền hủy tác vụ."}, status_code=403)
+
+    split_dir: Optional[str] = None
+    with _tasks_lock:
+        task = tasks.get(task_id)
+        if task is None:
+            return JSONResponse({"success": False, "error": "Task not found"}, status_code=404)
+        owner_id = task.get("owner_id")
+        if owner_id and owner_id != user["id"] and user.get("role") != "admin":
+            return JSONResponse({"success": False, "error": "Bạn không có quyền hủy bài chấm của người khác."}, status_code=403)
+        if task.get("status") != "awaiting_review":
+            return JSONResponse({"success": True, "task_id": task_id, "status": task.get("status")})
+        review_state = task.pop("_review_state", None) or {}
+        split_dir = (review_state.get("prepared") or {}).get("split_dir")
+        task.pop("review_turns", None)
+        task["status"] = "cancelled"
+        task["step"] = "Đã hủy tác vụ duyệt transcript."
+
+    if split_dir:
+        shutil.rmtree(str(split_dir), ignore_errors=True)
+    return JSONResponse({"success": True, "task_id": task_id, "status": "cancelled"})
+
+
 @app.get("/assess_status/{task_id}")
 def assess_status(task_id: str, user: dict = Depends(require_active_user)):
     with _tasks_lock:
@@ -790,7 +1089,7 @@ def assess_status(task_id: str, user: dict = Depends(require_active_user)):
     owner_id = task.get("owner_id")
     if owner_id and owner_id != user["id"] and user.get("role") != "admin":
         return JSONResponse({"success": False, "error": "Bạn không có quyền xem tiến trình bài chấm của người khác."}, status_code=403)
-    payload = {k: v for k, v in task.items() if k != "owner_id" and v is not None}
+    payload = {k: v for k, v in task.items() if k != "owner_id" and not k.startswith("_") and v is not None}
     return JSONResponse({"success": True, "data": jsonable_encoder(payload)})
 
 
@@ -1064,8 +1363,16 @@ def health_check():
         pass
 
     active_tasks = sum(1 for t in tasks.values() if t.get("status") == "processing")
+    awaiting_review_tasks = sum(1 for t in tasks.values() if t.get("status") == "awaiting_review")
     completed_tasks = sum(1 for t in tasks.values() if t.get("status") == "completed")
     error_tasks = sum(1 for t in tasks.values() if t.get("status") == "error")
+
+    try:
+        from infer.rag_store import get_rag_store
+
+        qdrant_info = get_rag_store().health_status()
+    except Exception as rag_err:
+        qdrant_info = {"enabled": False, "connected": False, "reason": str(rag_err)}
 
     return JSONResponse({
         "status": "healthy",
@@ -1077,8 +1384,10 @@ def health_check():
         "gpu_queue_waiting": _gpu_queue_count,
         "gpu_active_task": _gpu_active_task[:8] if _gpu_active_task else None,
         "tasks_active": active_tasks,
+        "tasks_awaiting_review": awaiting_review_tasks,
         "tasks_completed": completed_tasks,
         "tasks_error": error_tasks,
+        "qdrant": qdrant_info,
         "public_url": PUBLIC_URL,
     })
 

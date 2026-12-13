@@ -270,21 +270,64 @@ cudnn9_found = [d for d in nv_dirs + sys_dirs if glob.glob(os.path.join(d, "libc
 print(f"  -> NVIDIA lib dirs ({len(nv_dirs)}) | libcudnn_ops.so.9 dirs: {cudnn9_found}")
 PY
 
-echo "  -> Tải tài nguyên spaCy & NLTK..."
+echo "  -> Tải tài nguyên spaCy, NLTK & CPU embeddings (fastembed)..."
 if ! "$VENV_PY" -c "import spacy; spacy.load('en_core_web_sm')" >/dev/null 2>&1; then
   "$VENV_PY" -m spacy download en_core_web_sm
 fi
 "$VENV_PY" -c "import nltk; [nltk.download(p, quiet=True) for p in ('punkt','punkt_tab','averaged_perceptron_tagger_eng','cmudict','stopwords')]"
 "$VENV_PY" -c "import language_tool_python; lt = language_tool_python.LanguageTool('en-US'); lt.close()" \
   || echo "[WARN] Warm cache LanguageTool thất bại lúc setup, sẽ tự tải ở lần chạy đầu tiên."
+"$VENV_PY" -c "from fastembed import TextEmbedding; import env_config; list(TextEmbedding(model_name=env_config.get_qdrant_embed_model()).embed(['warm up']))" \
+  || echo "[WARN] Warm cache fastembed thất bại lúc setup, sẽ tự tải ở lần chạy đầu tiên."
 
-echo "  -> Kiểm tra nhanh toàn bộ thư viện AI & ASR..."
+echo "  -> Cài đặt Qdrant native binary (local vector DB cho RAG, chỉ bind 127.0.0.1:6333)..."
+QDRANT_VER="${QDRANT_VERSION:-v1.13.4}"
+QDRANT_STORAGE_DIR="${QDRANT_STORAGE_DIR:-/var/lib/speakai/qdrant}"
+QDRANT_CFG_FILE="${QDRANT_CONFIG_PATH:-/etc/speakai/qdrant.yaml}"
+mkdir -p "$QDRANT_STORAGE_DIR/storage" "$QDRANT_STORAGE_DIR/snapshots" "$(dirname "$QDRANT_CFG_FILE")"
+
+cat > "$QDRANT_CFG_FILE" <<QCFG
+log_level: INFO
+storage:
+  storage_path: ${QDRANT_STORAGE_DIR}/storage
+  snapshots_path: ${QDRANT_STORAGE_DIR}/snapshots
+service:
+  host: 127.0.0.1
+  http_port: ${QDRANT_PORT:-6333}
+  grpc_port: 6334
+  enable_tls: false
+telemetry_disabled: true
+QCFG
+
+if [[ ! -x /usr/local/bin/qdrant ]]; then
+  ARCH_RAW="$(uname -m)"
+  if [[ "$ARCH_RAW" == "aarch64" || "$ARCH_RAW" == "arm64" ]]; then
+    QDRANT_ARCH="aarch64-unknown-linux-musl"
+  else
+    QDRANT_ARCH="x86_64-unknown-linux-musl"
+  fi
+  QDRANT_URL_DL="https://github.com/qdrant/qdrant/releases/download/${QDRANT_VER}/qdrant-${QDRANT_ARCH}.tar.gz"
+  QDRANT_TMP_DIR="$(mktemp -d)"
+  if curl -fL --retry 3 --connect-timeout 15 -o "$QDRANT_TMP_DIR/qdrant.tar.gz" "$QDRANT_URL_DL"; then
+    tar -xzf "$QDRANT_TMP_DIR/qdrant.tar.gz" -C "$QDRANT_TMP_DIR"
+    install -m 0755 "$QDRANT_TMP_DIR/qdrant" /usr/local/bin/qdrant
+    echo "  -> Đã cài Qdrant $(/usr/local/bin/qdrant --version 2>/dev/null || echo "$QDRANT_VER") tại /usr/local/bin/qdrant"
+  else
+    echo "[WARN] Không tải được Qdrant binary từ GitHub (${QDRANT_URL_DL}) — backend vẫn chạy bình thường (RAG sẽ tạm tắt)."
+  fi
+  rm -rf "$QDRANT_TMP_DIR"
+else
+  echo "  -> Đã có /usr/local/bin/qdrant ($(/usr/local/bin/qdrant --version 2>/dev/null || echo 'installed'))"
+fi
+
+echo "  -> Kiểm tra nhanh toàn bộ thư viện AI, ASR & Qdrant RAG..."
 "$VENV_PY" - <<'PY'
 import importlib, sys
 required = [
     "torch", "torchaudio", "torch_geometric", "faster_whisper", "ctranslate2",
     "transformers", "peft", "accelerate", "huggingface_hub", "modelscope",
     "spacy", "nltk", "wordfreq", "language_tool_python",
+    "qdrant_client", "fastembed",
     "fastapi", "uvicorn", "psycopg", "soundfile", "yaml",
 ]
 missing = []

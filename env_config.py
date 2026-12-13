@@ -18,6 +18,10 @@ DEFAULT_ENV_FILE = ROOT / ".env"
 DEFAULT_LLM_ENDPOINT = "https://api.deepseek.com/chat/completions"
 DEFAULT_LLM_MODEL = "deepseek-flash"
 
+DEFAULT_QDRANT_URL = "http://127.0.0.1:6333"
+DEFAULT_QDRANT_COLLECTION = "speakai_asr_corrections"
+DEFAULT_QDRANT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+
 _ENV_LOADED = False
 
 
@@ -99,3 +103,24 @@ def get_llm_api_key() -> str:
         "LLM_API_KEY",
         aliases=("DEEPSEEK_API_KEY", "SPEAKAI_LLM_API_KEY"),
     )
+
+
+def get_qdrant_url() -> str:
+    """Return local Qdrant HTTP URL (VPS-only bare-metal instance)."""
+    return get_secret("QDRANT_URL", default=DEFAULT_QDRANT_URL).rstrip("/") or DEFAULT_QDRANT_URL
+
+
+def get_qdrant_collection() -> str:
+    """Return Qdrant collection name for global verified ASR corrections."""
+    return get_secret("QDRANT_COLLECTION", default=DEFAULT_QDRANT_COLLECTION) or DEFAULT_QDRANT_COLLECTION
+
+
+def get_qdrant_embed_model() -> str:
+    """Return CPU ONNX embedding model name for fastembed."""
+    return get_secret("QDRANT_EMBED_MODEL", default=DEFAULT_QDRANT_EMBED_MODEL) or DEFAULT_QDRANT_EMBED_MODEL
+
+
+def is_asr_rag_enabled() -> bool:
+    """Return whether Qdrant RAG lookup is enabled for ASR post-editing."""
+    raw = get_secret("ASR_RAG_ENABLED", default="true").strip().lower()
+    return raw not in ("0", "false", "no", "off")

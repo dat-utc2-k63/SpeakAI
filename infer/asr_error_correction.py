@@ -126,11 +126,13 @@ Use full dialogue context (T questions, recaps, and S adjacent turns) to fix ONL
 - Teacher-echo repair: if S has a garbled/nonsensical span (or heavily garbled line) and the following T turn directly echoes/recaps what S said (e.g. "you like X because Y"), reconstruct only the corrupted span from phonetic clues + T's echo while keeping S's learner grammar.
 - One-way name-from-spelling: NEVER rewrite a letter-by-letter spelling turn (e.g. "D-U-C.") to match a spoken name. Conversely, when S says "My name is <X>" and immediately answers a spelling question with a clean letter spelling (e.g. "D-U."), replace "<X>" with those spelled letters (capitalized, no hyphens) if "<X>" is an accent/phonetic variant; never replace S's spoken name with a Teacher's misheard name when S's spoken name already matches S's spelled letters.
 - Strict phonetic minimal-pair repair: ONLY replace an impossible/out-of-category word (or impossible duplicate clarification "X or X?") when the fix is BOTH contextually required AND closely phonetically similar to the ASR words. NEVER substitute an unrelated word that does not sound similar, and NEVER copy a number or age from a different question's turn.
+- Past verified fixes ("[RAG_HINTS]"): when provided, these are teacher-confirmed ASR corrections from past sessions; apply a hint ONLY when the question context AND phonetic sound closely match the current turn (never copy unrelated words/names/numbers).
 Preserve ALL genuine learner grammar/vocab errors (missing a/an, missing -s, S-V/pronoun mismatch, "My favorite is X", bare adj objects, "..." pauses, plausible word confusions). Never paraphrase or expand.
 Return JSON of changed turns only: {"corrections":[{"id":1,"text":"..."}]}"""
 
 SEQUENCE_SYSTEM_PROMPT = """English ASR post-editor for [{"id":1,"q":"optional","a":"transcript","alt":"optional"}].
 Use q, optional alt Whisper decode, and context to fix ONLY clear Whisper acoustic errors, homophones, and letter spellings ("A-N-N-A."); never output "[alt: ...]".
+- Past verified fixes ("[RAG_HINTS]"): when provided, apply a hint ONLY when the question context AND phonetic sound closely match the current turn (never copy unrelated words/names/numbers).
 Preserve ALL learner grammar/vocab errors (missing a/an, missing -s, S-V errors, "..." pauses); never paraphrase or expand.
 Return JSON of changed turns only: {"corrections":[{"id":1,"text":"..."}]}"""
 
@@ -361,12 +363,21 @@ class AsrErrorCorrector:
         api_key: Optional[str] = None,
         enable_llm: bool = True,
         timeout: float = 120.0,
+        rag_store: Any = None,
+        enable_rag: Optional[bool] = None,
+        rag_config: Optional[Dict[str, Any]] = None,
     ):
         self.enable_llm = enable_llm
         self.timeout = timeout
         self.endpoint = endpoint
         self.model = model
         self.api_key = api_key
+        self.rag_store = rag_store
+        self.rag_config = dict(rag_config or {})
+        if enable_rag is None:
+            self.enable_rag = bool(self.rag_config.get("enabled", True))
+        else:
+            self.enable_rag = bool(enable_rag)
 
         if self.enable_llm:
             try:
@@ -439,6 +450,24 @@ class AsrErrorCorrector:
                 return results
             system_prompt = SEQUENCE_SYSTEM_PROMPT
             user_content = json.dumps(items_payload, ensure_ascii=False, separators=(",", ":"))
+
+        if self.enable_rag:
+            try:
+                from infer.rag_store import format_rag_hints_block, get_rag_store
+
+                store = self.rag_store if self.rag_store is not None else get_rag_store()
+                if store is not None and getattr(store, "enabled", True):
+                    hints = store.retrieve_for_turns(
+                        results,
+                        top_k_per_turn=int(self.rag_config.get("top_k_per_turn", 2)),
+                        max_hints=int(self.rag_config.get("max_hints", 6)),
+                        min_score=float(self.rag_config.get("min_score", 0.72)),
+                    )
+                    hints_block = format_rag_hints_block(hints)
+                    if hints_block:
+                        user_content = f"{user_content}\n\n{hints_block}"
+            except Exception as rag_err:
+                logger.warning(f"[AsrCorrector] RAG retrieve notice: {rag_err}")
 
         # Precompute question-group scoping and per-turn student number tokens for deterministic guards
         turn_groups: List[int] = []
