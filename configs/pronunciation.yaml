@@ -102,7 +102,7 @@ nlp_scoring:
 sentence_split:
   min_silence_sec: 0.35
   silence_thresh_db: -40
-  min_segment_sec: 0.6
+  min_segment_sec: 0.35
   max_segment_sec: 12.0
   padding_sec: 0.1
   trim_edges: false
@@ -114,6 +114,10 @@ diarization:
   vad_threshold_db: -42.0
   consecutive_merge_gap_sec: 2.5
   min_similarity_threshold: 0.40
+  boundary_window_sec: 0.75
+  boundary_step_sec: 0.10
+  switch_penalty_continuous: 1.45
+  switch_penalty_pause: 0.55
 
 asr_correction:
   enabled: true

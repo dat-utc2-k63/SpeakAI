@@ -157,6 +157,21 @@ def normalize_letter_spelling(text: str, teacher_prompt: Optional[str] = None) -
     return "-".join(ch.upper() for ch in letters) + "."
 
 
+def _normalize_spoken_intro_name(s: str) -> str:
+    """General English orthography for single spoken names after 'My name is '."""
+    s = re.sub(
+        r"^(My name is )([A-Za-z](?:[- ][A-Za-z]){1,10})([.!?]?)$",
+        lambda m: f"{m.group(1)}{re.sub(r'[- ]', '', m.group(2)).capitalize()}{m.group(3)}",
+        s,
+    )
+    s = re.sub(
+        r"^(My name is )([a-z]{2,})([.!?]?)$",
+        lambda m: f"{m.group(1)}{m.group(2).capitalize()}{m.group(3)}",
+        s,
+    )
+    return s
+
+
 def deterministic_clean_transcript(text: str, teacher_prompt: Optional[str] = None) -> str:
     """Minimal whitespace, letter-spelling, and ALL-CAPS normalizer without heuristic word manipulation."""
     s = normalize_whitespace(text)
@@ -170,12 +185,7 @@ def deterministic_clean_transcript(text: str, teacher_prompt: Optional[str] = No
     if not is_spelling and s.isupper() and len(s) > 2:
         s = s[0].upper() + s[1:].lower()
         s = re.sub(r"\bi('m|'ll|'ve|'d)?\b", lambda m: "I" + (m.group(1) or ""), s)
-    # Capitalize an all-lowercase single name right after "My name is " (general English orthography)
-    s = re.sub(
-        r"^(My name is )([a-z]{2,})([.!?]?)$",
-        lambda m: f"{m.group(1)}{m.group(2).capitalize()}{m.group(3)}",
-        s,
-    )
+    s = _normalize_spoken_intro_name(s)
     if not s.endswith((".", "!", "?")):
         s += "."
     return s
@@ -520,7 +530,9 @@ class AsrErrorCorrector:
                             other_student_numbers=other_nums,
                         ):
                             spelled_val = normalize_letter_spelling(new_val, teacher_prompt=t.get("teacher_prompt"))
-                            t["transcript"] = spelled_val if spelled_val is not None else new_val
+                            t["transcript"] = (
+                                spelled_val if spelled_val is not None else _normalize_spoken_intro_name(new_val)
+                            )
                     return results
             except requests.exceptions.Timeout as exc:
                 logger.warning(f"[AsrCorrector] Attempt {attempt + 1} LLM timeout notice ({exc}).")

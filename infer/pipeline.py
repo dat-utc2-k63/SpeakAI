@@ -517,8 +517,8 @@ class SpeakingPipeline:
         min_sim_thresh = float(diar_cfg.get("min_similarity_threshold", 0.40))
         boundary_win = float(diar_cfg.get("boundary_window_sec", 0.75))
         boundary_step = float(diar_cfg.get("boundary_step_sec", 0.10))
-        sw_cont = float(diar_cfg.get("switch_penalty_continuous", 1.6))
-        sw_pause = float(diar_cfg.get("switch_penalty_pause", 0.6))
+        sw_cont = float(diar_cfg.get("switch_penalty_continuous", 1.45))
+        sw_pause = float(diar_cfg.get("switch_penalty_pause", 0.55))
         self.diarizer = TwoSpeakerSplitter(
             device=init_diar_device,
             vad_threshold_db=vad_thresh,
@@ -677,7 +677,7 @@ class SpeakingPipeline:
             speaker,
             track_preprocess,
             merge_gap_sec=merge_gap,
-            min_duration_sec=float(split_cfg.get("min_segment_sec", 0.6)),
+            min_duration_sec=float(split_cfg.get("min_segment_sec", 0.35)),
             prefix=f"{speaker.lower()}_turn",
             intervening_backchannel_max_sec=float(split_cfg.get("intervening_backchannel_max_sec", 0.85)),
         )
@@ -798,7 +798,7 @@ class SpeakingPipeline:
         # -------------------------------------------------------------
         # 5. CONVERSATIONAL PRAGMATICS (General minor clauses / greetings)
         # -------------------------------------------------------------
-        if clean_text.lower().rstrip(".!") in {"hello", "hi", "goodbye", "bye", "thank you", "thanks"}:
+        if clean_text.lower().rstrip(".!") in {"hello", "hi", "goodbye", "bye", "bye bye", "thank you", "thanks"}:
             r_gra = max(r_gra, 7.0)
 
         # -------------------------------------------------------------

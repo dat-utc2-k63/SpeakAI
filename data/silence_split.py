@@ -227,7 +227,7 @@ def export_diarization_clips(
     preprocess: Optional[PreprocessConfig] = None,
     *,
     merge_gap_sec: float = 1.2,
-    min_duration_sec: float = 0.6,
+    min_duration_sec: float = 0.35,
     prefix: str = "sent",
     intervening_backchannel_max_sec: float = 0.85,
 ) -> List[Dict[str, Any]]:

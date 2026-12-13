@@ -63,8 +63,10 @@ class TwoSpeakerSplitter:
         step_sec: float = 0.5,
         boundary_step_sec: float = 0.1,
         min_similarity_threshold: float = 0.40,
-        switch_penalty_continuous: float = 1.6,
-        switch_penalty_pause: float = 0.6,
+        switch_penalty_continuous: float = 1.45,
+        switch_penalty_pause: float = 0.55,
+        short_turn_max_sec: float = 1.3,
+        short_turn_min_margin: float = 0.10,
     ) -> None:
         self.embedder = embedder or ERes2NetEmbedder(device=device)
         self.vad = vad or RmsVad(threshold_db=vad_threshold_db)
@@ -74,6 +76,8 @@ class TwoSpeakerSplitter:
         self.min_similarity_threshold = min_similarity_threshold
         self.switch_penalty_continuous = float(switch_penalty_continuous)
         self.switch_penalty_pause = float(switch_penalty_pause)
+        self.short_turn_max_sec = float(short_turn_max_sec)
+        self.short_turn_min_margin = float(short_turn_min_margin)
         self.buffer = SlidingWindowBuffer(window_sec=cluster_window_sec, step_sec=step_sec)
         self.boundary_buffer = SlidingWindowBuffer(
             window_sec=boundary_window_sec, 
@@ -355,6 +359,9 @@ class TwoSpeakerSplitter:
             else:
                 merged_segments.append(seg)
 
+        if n_clusters > 1:
+            merged_segments = self._verify_short_sandwiched_turns(audio, sample_rate, merged_segments, centers)
+
         # ════════════════════════════════════════════════════════════════════
         # Pass 3: Role Assignment from In-Domain Clustered Segments
         # (Uses in-domain session centroids from Pass 1+2 to avoid out-of-domain
@@ -400,13 +407,54 @@ class TwoSpeakerSplitter:
         print(f"[Diarize] ✅ Total diarization completed in {total_time:.2f}s ({len(final_segments)} segments)")
         return final_segments, teacher_cluster
 
+    def _verify_short_sandwiched_turns(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        segs: list[dict],
+        centers: list[np.ndarray],
+    ) -> list[dict]:
+        """Keep a short turn sandwiched between the other speaker only if its own embedding clearly matches its Pass-1 centroid.
+
+        Rejected false flips are absorbed back into the surrounding speaker and re-merged.
+        """
+        if len(segs) < 3 or len(centers) < 2:
+            return segs
+        cand = [
+            i for i in range(1, len(segs) - 1)
+            if (segs[i]["end"] - segs[i]["start"]) < self.short_turn_max_sec
+            and segs[i - 1]["cluster"] == segs[i + 1]["cluster"] != segs[i]["cluster"]
+        ]
+        if not cand:
+            return segs
+        cents = {k: centers[k] / (np.linalg.norm(centers[k]) + 1e-9) for k in (0, 1)}
+        cand_embs = self.embedder.embed_batch(
+            [audio[int(segs[i]["start"] * sample_rate):int(segs[i]["end"] * sample_rate)] for i in cand]
+        )
+        for i, e in zip(cand, cand_embs):
+            own = segs[i]["cluster"]
+            if e is None:
+                segs[i]["cluster"] = 1 - own
+                continue
+            e = e / (np.linalg.norm(e) + 1e-9)
+            margin = float(np.dot(e, cents[own])) - float(np.dot(e, cents[1 - own]))
+            if margin < self.short_turn_min_margin:
+                segs[i]["cluster"] = 1 - own
+        out: list[dict] = []
+        for s in segs:
+            if out and out[-1]["cluster"] == s["cluster"] and (s["start"] - out[-1]["end"]) < self.merge_gap_sec:
+                out[-1]["end"] = s["end"]
+            else:
+                out.append(dict(s))
+        return out
+
     @staticmethod
     def _viterbi_decode_states(
         obs_eff: np.ndarray,
         vad_speech: np.ndarray,
         *,
-        p_cont: float = 1.6,
-        p_pause: float = 0.6,
+        p_cont: float = 1.45,
+        p_pause: float = 0.55,
         pause_frames: int = 5,
     ) -> np.ndarray:
         """Decode optimal 2-speaker state sequence over 50ms frames with gap-aware switch penalties."""
