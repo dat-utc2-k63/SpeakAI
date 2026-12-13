@@ -1013,6 +1013,7 @@ class SpeakingPipeline:
                 meta = transcribe_audio_with_meta(seg["path"], asr_config=self._asr_cfg, prompt=s_prompt)
                 clean_tr = meta.get("text", "").strip()
                 raw_tr = meta.get("raw_text", "").strip()
+                alt_tr = meta.get("alt_text", "").strip()
                 detected_lang = meta.get("language", "en")
                 is_vi_from_asr = bool(meta.get("is_vietnamese", False))
             except ValueError as ve:
@@ -1054,6 +1055,7 @@ class SpeakingPipeline:
                 "duration_sec": seg.get("duration_sec", 0.0),
                 "audio": str(seg["path"]),
                 "transcript": display_tr,
+                "alt_transcript": "" if is_vi else alt_tr,
                 "is_vietnamese": is_vi,
                 "language": "vi" if is_vi else detected_lang,
             })
@@ -1194,6 +1196,7 @@ class SpeakingPipeline:
                         meta = transcribe_audio_with_meta(comb_path, asr_config=self._asr_cfg, prompt=merge_context)
                         m_clean = meta.get("text", "").strip()
                         m_raw = meta.get("raw_text", "").strip()
+                        m_alt = meta.get("alt_text", "").strip()
                         m_lang = meta.get("language", "en")
                         m_is_vi = bool(meta.get("is_vietnamese", False))
 
@@ -1204,6 +1207,7 @@ class SpeakingPipeline:
                             "duration_sec": round(stitched.shape[1] / sr, 3),
                             "audio": str(comb_path),
                             "transcript": m_raw if m_is_vi else m_clean,
+                            "alt_transcript": "" if m_is_vi else m_alt,
                             "is_vietnamese": m_is_vi,
                             "language": "vi" if m_is_vi else m_lang,
                         }
@@ -1246,6 +1250,7 @@ class SpeakingPipeline:
                                 "role": "student",
                                 "raw_transcript": s_txt,
                                 "transcript": s_txt,
+                                "alt_transcript": (cand.get("alt_transcript") or "").strip(),
                             })
                     timeline_entries.sort(
                         key=lambda x: (x["start_sec"], 0 if x["kind"] == "teacher" else 1)
@@ -1274,6 +1279,7 @@ class SpeakingPipeline:
                             "turn_id": idx,
                             "raw_transcript": cand.get("transcript", ""),
                             "transcript": cand.get("transcript", ""),
+                            "alt_transcript": (cand.get("alt_transcript") or "").strip(),
                         }
                         for idx, cand in enumerate(candidates, start=1)
                     ]
@@ -1696,6 +1702,7 @@ class SpeakingPipeline:
                     )
                     clean_tr = meta.get("text", "").strip()
                     raw_tr = meta.get("raw_text", "").strip()
+                    alt_tr = meta.get("alt_text", "").strip()
                     detected_lang = meta.get("language", "en")
                     is_vi_from_asr = bool(meta.get("is_vietnamese", False))
                 except ValueError as ve:
@@ -1736,6 +1743,7 @@ class SpeakingPipeline:
                     "duration_sec": seg.get("duration_sec", 0.0),
                     "audio": str(seg["path"]),
                     "transcript": display_tr,
+                    "alt_transcript": "" if is_vi else alt_tr,
                     "is_vietnamese": is_vi,
                     "language": "vi" if is_vi else detected_lang,
                 })
@@ -1781,6 +1789,7 @@ class SpeakingPipeline:
                             )
                             m_clean = meta.get("text", "").strip()
                             m_raw = meta.get("raw_text", "").strip()
+                            m_alt = meta.get("alt_text", "").strip()
                             m_lang = meta.get("language", "en")
                             m_is_vi = bool(meta.get("is_vietnamese", False))
                             if m_clean or m_raw:
@@ -1791,6 +1800,7 @@ class SpeakingPipeline:
                                     "duration_sec": round(stitched.shape[1] / sr_m, 3),
                                     "audio": str(comb_path),
                                     "transcript": m_raw if m_is_vi else m_clean,
+                                    "alt_transcript": "" if m_is_vi else m_alt,
                                     "is_vietnamese": m_is_vi,
                                     "language": "vi" if m_is_vi else m_lang,
                                 }
@@ -1818,6 +1828,7 @@ class SpeakingPipeline:
                         "turn_id": idx + 1,
                         "raw_transcript": cand.get("transcript", ""),
                         "transcript": cand.get("transcript", ""),
+                        "alt_transcript": (cand.get("alt_transcript") or "").strip(),
                         "teacher_prompt": prompt_ctx,
                     }
                     for idx, cand in enumerate(candidates)

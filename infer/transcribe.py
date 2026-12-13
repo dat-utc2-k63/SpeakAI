@@ -627,14 +627,15 @@ class WhisperTranscriber:
         *,
         language: Optional[str],
         prompt: Optional[str] = None,
-    ) -> Tuple[str, str]:
+    ) -> Tuple[str, str, str, float]:
         self.ensure_loaded()
-        orig_duration_sec = float(wav_np.shape[0]) / float(WHISPER_SR) if wav_np.ndim == 1 else 0.0
-        if wav_np.ndim == 1 and 0 < wav_np.shape[0] < int(28.0 * WHISPER_SR):
+        orig_wav_np = wav_np
+        orig_duration_sec = float(orig_wav_np.shape[0]) / float(WHISPER_SR) if orig_wav_np.ndim == 1 else 0.0
+        if orig_wav_np.ndim == 1 and 0 < orig_wav_np.shape[0] < int(28.0 * WHISPER_SR):
             pad_left = int(0.20 * WHISPER_SR)
             pad_right = int(0.12 * WHISPER_SR)
             wav_np = np.ascontiguousarray(
-                np.pad(wav_np, (pad_left, pad_right), mode="constant"),
+                np.pad(orig_wav_np, (pad_left, pad_right), mode="constant"),
                 dtype=np.float32,
             )
         model_max_len = int(getattr(self.model, "max_length", 448) or 448)
@@ -691,14 +692,15 @@ class WhisperTranscriber:
             mean_lp = (sum(lps) / float(len(lps))) if lps else -9.0
             return " ".join(parts), mean_lp
 
-        def _exec_transcribe(kw: Dict[str, Any]) -> Tuple[str, float, Any]:
+        def _exec_transcribe(kw: Dict[str, Any], audio_arr: Optional[np.ndarray] = None) -> Tuple[str, float, Any]:
+            target_wav = wav_np if audio_arr is None else audio_arr
             eff_kw = (
                 {k: v for k, v in kw.items() if k in self._transcribe_params}
                 if getattr(self, "_transcribe_params", None)
                 else kw
             )
             try:
-                segs, inf = self.model.transcribe(wav_np, **eff_kw)
+                segs, inf = self.model.transcribe(target_wav, **eff_kw)
                 txt, mlp = _collect_text(segs)
                 return txt, mlp, inf
             except RuntimeError as exc:
@@ -707,7 +709,7 @@ class WhisperTranscriber:
                         self._retried_linux_preload = True
                         _preload_linux_cuda_libs(force=True)
                         try:
-                            segs, inf = self.model.transcribe(wav_np, **eff_kw)
+                            segs, inf = self.model.transcribe(target_wav, **eff_kw)
                             txt, mlp = _collect_text(segs)
                             return txt, mlp, inf
                         except RuntimeError as exc2:
@@ -719,18 +721,21 @@ class WhisperTranscriber:
                         if getattr(self, "_transcribe_params", None)
                         else kw
                     )
-                    segs, inf = self.model.transcribe(wav_np, **cpu_eff_kw)
+                    segs, inf = self.model.transcribe(target_wav, **cpu_eff_kw)
                     txt, mlp = _collect_text(segs)
                     return txt, mlp, inf
                 raise
 
         raw_text, raw_lp, info = _exec_transcribe(trans_kw)
         used_lang = getattr(info, "language", None) or language or "en"
+        alt_text = ""
+        norm_alnum = lambda s: re.findall(r"[a-z0-9']+", (s or "").lower())
+        _adjacent_repeat_count = lambda toks: sum(1 for a, b in zip(toks, toks[1:]) if a == b)
 
         # Guard against prompt-echo hallucination, low-confidence prompt hallucinations, or runaway word-rate loops
         if clean_prompt:
-            raw_tokens = re.findall(r"[a-z0-9']+", raw_text.lower())
-            prompt_tokens_list = re.findall(r"[a-z0-9']+", clean_prompt.lower())
+            raw_tokens = norm_alnum(raw_text)
+            prompt_tokens_list = norm_alnum(clean_prompt)
             cleaned_preview = clean_whisper_hallucinations(raw_text)
             raw_trigrams = {tuple(raw_tokens[k : k + 3]) for k in range(max(0, len(raw_tokens) - 2))}
             prompt_trigrams = {tuple(prompt_tokens_list[k : k + 3]) for k in range(max(0, len(prompt_tokens_list) - 2))}
@@ -748,21 +753,57 @@ class WhisperTranscriber:
             max_plausible_words = max(10, int(math.ceil(orig_duration_sec * 6.5)))
             too_many_words = len(raw_tokens) > max_plausible_words
             low_conf_prompt = raw_lp < -0.82
+            unprompted_ran = False
             if looks_like_prompt_echo or too_many_words or low_conf_prompt:
+                unprompted_ran = True
                 trans_kw.pop("initial_prompt", None)
                 retry_text, retry_lp, info_retry = _exec_transcribe(trans_kw)
                 retry_clean = clean_whisper_hallucinations(retry_text)
                 if looks_like_prompt_echo:
                     if retry_clean:
                         raw_text = retry_text
+                        raw_lp = retry_lp
                         used_lang = getattr(info_retry, "language", None) or used_lang
                 elif not retry_clean and low_conf_prompt:
                     raw_text = ""
+                    raw_lp = retry_lp
                 elif (retry_lp > raw_lp + 0.08) or (too_many_words and len(retry_text.split()) < len(raw_tokens)):
                     raw_text = retry_text
+                    raw_lp = retry_lp
                     used_lang = getattr(info_retry, "language", None) or used_lang
+                elif retry_clean and len(retry_clean.split()) <= max_plausible_words and norm_alnum(retry_clean) != raw_tokens:
+                    alt_text = retry_clean
 
-        return raw_text, str(used_lang).lower()
+            # Dual-hypothesis acoustic decoding on uncertain or letter-spelling turns
+            is_spelling_prompt = clean_prompt.startswith("A-B-C-D-E-")
+            if (
+                not alt_text
+                and not unprompted_ran
+                and (raw_lp < -0.55 or is_spelling_prompt)
+                and orig_wav_np.ndim == 1
+                and 0 < orig_wav_np.shape[0] < int(28.0 * WHISPER_SR)
+            ):
+                alt_wav_np = np.ascontiguousarray(
+                    np.pad(orig_wav_np, (int(0.30 * WHISPER_SR), int(0.20 * WHISPER_SR)), mode="constant"),
+                    dtype=np.float32,
+                )
+                kw_no_prompt = dict(trans_kw)
+                kw_no_prompt.pop("initial_prompt", None)
+                alt_raw, alt_lp, _ = _exec_transcribe(kw_no_prompt, audio_arr=alt_wav_np)
+                alt_clean = clean_whisper_hallucinations(alt_raw)
+                lp_margin = 0.25 if is_spelling_prompt else 0.15
+                alt_tokens = norm_alnum(alt_clean)
+                raw_tokens_cmp = norm_alnum(raw_text)
+                if (
+                    alt_clean
+                    and len(alt_clean.split()) <= max_plausible_words
+                    and alt_lp >= raw_lp - lp_margin
+                    and alt_tokens != raw_tokens_cmp
+                    and _adjacent_repeat_count(alt_tokens) <= _adjacent_repeat_count(raw_tokens_cmp)
+                ):
+                    alt_text = alt_clean
+
+        return raw_text, str(used_lang).lower(), alt_text, float(raw_lp)
 
     def _transcribe_waveform_with_meta(
         self,
@@ -777,7 +818,7 @@ class WhisperTranscriber:
         target_mode = (language_override or ("auto" if self._explicit_auto else self.language) or "en").strip().lower()
 
         if target_mode not in ("auto", "", "none"):
-            raw_text, used_lang = self._run_ct2_transcribe(
+            raw_text, used_lang, alt_text, raw_lp = self._run_ct2_transcribe(
                 wav_np,
                 language=target_mode,
                 prompt=prompt,
@@ -787,13 +828,15 @@ class WhisperTranscriber:
             return {
                 "text": normalized_text,
                 "raw_text": raw_text.strip(),
+                "alt_text": alt_text.strip(),
+                "avg_logprob": round(raw_lp, 3),
                 "language": used_lang,
                 "is_vietnamese": is_vi,
             }
 
         # Bilingual auto mode (e.g., EN/VI)
         detected_lang, lang_probs = self.detect_language_probs(wav_np)
-        raw_text, used_lang = self._run_ct2_transcribe(
+        raw_text, used_lang, alt_text, raw_lp = self._run_ct2_transcribe(
             wav_np,
             language=detected_lang,
             prompt=prompt,
@@ -811,6 +854,8 @@ class WhisperTranscriber:
         return {
             "text": normalized_text,
             "raw_text": raw_text.strip(),
+            "alt_text": alt_text.strip(),
+            "avg_logprob": round(raw_lp, 3),
             "language": final_lang,
             "is_vietnamese": is_vi,
             **vi_stats,

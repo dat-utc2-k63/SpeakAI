@@ -142,6 +142,8 @@ class DeepSeekMigrationTests(unittest.TestCase):
         self.assertEqual(deterministic_clean_transcript("d, u, c"), "D-U-C.")
         self.assertEqual(deterministic_clean_transcript("I am."), "I am.")
         self.assertEqual(deterministic_clean_transcript("My name is Du."), "My name is Du.")
+        self.assertEqual(deterministic_clean_transcript("My name is duc."), "My name is Duc.")
+        self.assertEqual(deterministic_clean_transcript("My name is sophia."), "My name is Sophia.")
 
     def test_hybrid_scorer_parses_json_object_and_passes_params(self):
         from infer.hybrid_nlp_scorer import call_single_llm_assessment, evaluate_conversation_linguistics
@@ -305,7 +307,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
             inst._transcribe_params = frozenset({"language", "task", "beam_size"})
 
         with patch.object(inst, "_fallback_to_cpu", side_effect=_fake_fallback) as mock_fb:
-            text, used_lang = inst._run_ct2_transcribe(
+            text, used_lang, alt_text, avg_lp = inst._run_ct2_transcribe(
                 np.zeros(1600, dtype=np.float32),
                 language="en",
                 prompt="Teacher says hi.",
@@ -313,6 +315,8 @@ class DeepSeekMigrationTests(unittest.TestCase):
 
         self.assertEqual(text, "Hello world.")
         self.assertEqual(used_lang, "en")
+        self.assertEqual(alt_text, "")
+        self.assertAlmostEqual(avg_lp, -0.2, places=3)
         mock_fb.assert_called_once()
         # Unknown kwargs like max_new_tokens/vad_filter should have been stripped on CUDA call
         self.assertNotIn("max_new_tokens", captured_kwargs[0])
@@ -322,6 +326,162 @@ class DeepSeekMigrationTests(unittest.TestCase):
         # Calling .to("cuda:0") after CUDA failure must keep CPU device
         inst.to("cuda:0")
         self.assertEqual(inst.device.type, "cpu")
+
+    def test_build_context_prompt_for_turn_extracts_concise_question(self):
+        from infer.pipeline import build_context_prompt_for_turn
+
+        self.assertEqual(
+            build_context_prompt_for_turn("oh you like coca-cola all right so what color do you like"),
+            "What color do you like?",
+        )
+        self.assertEqual(
+            build_context_prompt_for_turn("Hello Sophia, how do you spell your name?"),
+            "A-B-C-D-E-F-G-H-I-J-K-L-M-N-O-P-Q-R-S-T-U-V-W-X-Y-Z.",
+        )
+        self.assertIsNone(build_context_prompt_for_turn("Hi, what's your name?"))
+        self.assertIsNone(build_context_prompt_for_turn("Thank you."))
+        self.assertIsNone(build_context_prompt_for_turn("Okay."))
+        self.assertIsNone(build_context_prompt_for_turn("Great."))
+
+    def test_spelling_letter_preservation_and_number_borrowing_guards(self):
+        from infer.asr_error_correction import _is_plausible_correction
+
+        # Reject mutating letter-spelling to letters not in primary or alt decodes
+        self.assertFalse(_is_plausible_correction("D-G-U-C.", "D-U-K-E.", alt="D-U-C."))
+        # Accept letter-spelling refinement backed by alt acoustic decode
+        self.assertTrue(_is_plausible_correction("T-H-A-A-O-A.", "K-H-O-A.", alt="K-H-A-A-O-A."))
+
+        # Reject borrowing a number from another student turn (e.g. 'Six people.' -> age)
+        self.assertFalse(
+            _is_plausible_correction(
+                "Am I is all?",
+                "I'm six years old.",
+                alt="",
+                next_teacher_text="Okay.",
+                other_student_numbers={"6"},
+            )
+        )
+        # Accept genuine phonetic age recovery not copied from another student turn
+        self.assertTrue(
+            _is_plausible_correction(
+                "Am I is all?",
+                "I'm eight years old.",
+                alt="I am Ayes Al.",
+                next_teacher_text="Okay.",
+                other_student_numbers={"6"},
+            )
+        )
+
+    def test_asr_corrector_dual_hypothesis_timeline_and_alt_stripping(self):
+        from infer.asr_error_correction import AsrErrorCorrector
+
+        corrector = AsrErrorCorrector(
+            endpoint="https://api.deepseek.com/chat/completions",
+            model="deepseek-flash",
+            api_key="sk-test",
+            enable_llm=True,
+        )
+        turns = [
+            {"turn_id": 1, "role": "T", "transcript": "What is your favorite drink?"},
+            {
+                "turn_id": 2,
+                "role": "S",
+                "transcript": "My favorite thing is all the tools.",
+                "alt_transcript": "My favorite drink is orange juice.",
+            },
+            {"turn_id": 3, "role": "S", "transcript": "Thank you.", "alt_transcript": "Thank you."},
+        ]
+
+        captured_user_prompt = {}
+
+        def fake_post(endpoint, api_key, model, messages, **kwargs):
+            captured_user_prompt["content"] = messages[1]["content"]
+            return (
+                '{"corrections":[{"id":2,"why":"alt","text":"My favorite drink is orange juice. [alt: ignored]"}]}',
+                200,
+                None,
+            )
+
+        with patch("infer.asr_error_correction.post_llm_chat_completion", side_effect=fake_post):
+            out = corrector.correct_turns(turns)
+
+        self.assertIn("[alt: My favorite drink is orange juice.]", captured_user_prompt["content"])
+        self.assertNotIn("[alt: Thank you.]", captured_user_prompt["content"])
+        self.assertEqual(out[1]["transcript"], "My favorite drink is orange juice.")
+
+    def test_phantom_spelling_guard_and_full_clause_phatic_guard(self):
+        from infer.asr_error_correction import _is_plausible_correction
+        from infer.hybrid_nlp_scorer import evaluate_conversation_linguistics
+
+        # Phantom-spelling guard blocks non-spelling phrases turning into hyphenated letters
+        self.assertFalse(
+            _is_plausible_correction(
+                "Am I is all?",
+                "L-A-S-L.",
+                prev_teacher_text="How old are you?",
+            )
+        )
+        # Allows spelled repair when teacher explicitly asked to spell
+        self.assertTrue(
+            _is_plausible_correction(
+                "dee you see",
+                "D-U-C.",
+                prev_teacher_text="How do you spell your name?",
+            )
+        )
+
+        # Full-clause phatic guard keeps >4-word clauses scored even if LLM flags scorable=False
+        turns = [
+            {
+                "index": 1,
+                "scored": True,
+                "transcript": "There are three people in my family.",
+                "scores": {"score_pronunciation": 7.5, "score_fluency": 7.5, "p_continuous": 7.5},
+            },
+            {
+                "index": 2,
+                "scored": True,
+                "transcript": "Thank you.",
+                "scores": {"score_pronunciation": 8.0, "score_fluency": 8.0, "p_continuous": 8.0},
+            },
+        ]
+        precomputed = {
+            1: {"scorable": False, "skip_reason": "phatic"},
+            2: {"scorable": False, "skip_reason": "phatic"},
+        }
+        out = evaluate_conversation_linguistics(turns, precomputed_llm_results=precomputed)
+        self.assertTrue(out[0]["scored"])
+        self.assertIsNotNone(out[0]["overall"])
+        self.assertFalse(out[1]["scored"])
+        self.assertEqual(out[1]["eligibility_reason"], "non_substantive:phatic")
+
+    def test_question_group_number_guard_allows_same_question_elaboration(self):
+        from infer.asr_error_correction import AsrErrorCorrector
+
+        corrector = AsrErrorCorrector(
+            endpoint="https://api.deepseek.com/chat/completions",
+            model="deepseek-flash",
+            api_key="sk-test",
+            enable_llm=True,
+        )
+        turns = [
+            {"turn_id": 1, "role": "T", "transcript": "How old are you."},
+            {"turn_id": 2, "role": "S", "transcript": "How are you all."},
+            {"turn_id": 3, "role": "T", "transcript": "How many people are there in your family."},
+            {"turn_id": 4, "role": "S", "transcript": "I see people."},
+            {"turn_id": 5, "role": "T", "transcript": "There are."},
+            {"turn_id": 6, "role": "S", "transcript": "There are six people in my family."},
+        ]
+        with patch(
+            "infer.asr_error_correction.post_llm_chat_completion",
+            return_value=('{"corrections":[{"id":2,"text":"I\'m six years old."},{"id":4,"text":"Six people."}]}', 200, None),
+        ):
+            out = corrector.correct_turns(turns)
+
+        # Cross-question borrowing into 'How old are you.' must stay blocked
+        self.assertEqual(out[1]["transcript"], "How are you all.")
+        # Same-question elaboration ('There are.' / 'There are six people...') is allowed
+        self.assertEqual(out[3]["transcript"], "Six people.")
 
 
 if __name__ == "__main__":

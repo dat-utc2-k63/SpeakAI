@@ -473,8 +473,14 @@ def evaluate_conversation_linguistics(
             scored_turns, endpoint=endpoint, model=model, api_key=api_key
         )
 
+    turn_wc = {
+        int(st.get("index", st.get("id", 0))): len((st.get("transcript") or "").strip().split())
+        for st in scored_turns
+    }
     non_substantive_ids = {
-        int(k) for k, v in llm_results.items() if isinstance(v, dict) and v.get("scorable") is False
+        int(k)
+        for k, v in llm_results.items()
+        if isinstance(v, dict) and v.get("scorable") is False and turn_wc.get(int(k), 0) <= 4
     }
 
     # Empirical Bayes speaker-level acoustic pronunciation mean (excluding non-substantive turns)
@@ -497,7 +503,7 @@ def evaluate_conversation_linguistics(
         t_id = int(t.get("index", t.get("id", 0)))
         llm_turn = llm_results.get(t_id)
 
-        if llm_turn and llm_turn.get("scorable") is False:
+        if llm_turn and llm_turn.get("scorable") is False and len(tr.split()) <= 4:
             reason = str(llm_turn.get("skip_reason") or "non_substantive").strip() or "non_substantive"
             t["scored"] = False
             t["eligibility_reason"] = f"non_substantive:{reason}"
@@ -521,7 +527,11 @@ def evaluate_conversation_linguistics(
 
         fc_acoustic = float(sc.get("fc_acoustic", sc.get("score_fluency_coherence", sc.get("fluency", 7.0))))
 
-        if llm_turn:
+        if (
+            llm_turn
+            and isinstance(llm_turn, dict)
+            and all(k in llm_turn for k in ("fc", "lr", "gra"))
+        ):
             # Contextual IELTS examiner (deepseek-flash) blended with local NLP & acoustic signals
             # Prevent rule-based NLP from inflating a turn where the contextual LLM detected a grammar error
             eff_nlp_gra = min(nlp_gra, llm_turn["gra"]) if llm_turn["gra"] <= 6.5 else nlp_gra
