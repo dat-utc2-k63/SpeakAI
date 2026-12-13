@@ -62,7 +62,6 @@ class TwoSpeakerSplitter:
         consecutive_merge_gap_sec: float = 2.5,
         step_sec: float = 0.5,
         boundary_step_sec: float = 0.1,
-        min_similarity_threshold: float = 0.40,
         switch_penalty_continuous: float = 1.45,
         switch_penalty_pause: float = 0.55,
         short_turn_max_sec: float = 1.3,
@@ -73,7 +72,6 @@ class TwoSpeakerSplitter:
         self.min_segment_sec = min_segment_sec
         self.merge_gap_sec = merge_gap_sec
         self.consecutive_merge_gap_sec = consecutive_merge_gap_sec
-        self.min_similarity_threshold = min_similarity_threshold
         self.switch_penalty_continuous = float(switch_penalty_continuous)
         self.switch_penalty_pause = float(switch_penalty_pause)
         self.short_turn_max_sec = float(short_turn_max_sec)
@@ -392,13 +390,7 @@ class TwoSpeakerSplitter:
             last = merged_roles[-1]
             gap = seg.start - last.end
             if last.speaker == seg.speaker and (gap <= self.consecutive_merge_gap_sec):
-                d1 = max(0.01, last.end - last.start)
-                d2 = max(0.01, seg.end - seg.start)
                 last.end = seg.end
-                if last.teacher_score is not None and seg.teacher_score is not None:
-                    last.teacher_score = round((last.teacher_score * d1 + seg.teacher_score * d2) / (d1 + d2), 4)
-                if last.student_score is not None and seg.student_score is not None:
-                    last.student_score = round((last.student_score * d1 + seg.student_score * d2) / (d1 + d2), 4)
             else:
                 merged_roles.append(seg)
         final_segments = merged_roles

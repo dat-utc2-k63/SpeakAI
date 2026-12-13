@@ -971,24 +971,6 @@ class WhisperTranscriber:
         return meta["text"]
 
 
-def reset_transcriber() -> None:
-    """Clear cached transcriber instance and free GPU memory."""
-    global _transcriber, _transcriber_error
-    with _lock:
-        if _transcriber is not None:
-            try:
-                ct2 = getattr(getattr(_transcriber, "model", None), "model", None)
-                if ct2 is not None and getattr(ct2, "model_is_loaded", False):
-                    ct2.unload_model(to_cpu=False)
-            except Exception:
-                pass
-        _transcriber = None
-        _transcriber_error = None
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-
 def get_transcriber(
     device: Optional[str] = None,
     asr_config: Optional[Dict[str, Any]] = None,

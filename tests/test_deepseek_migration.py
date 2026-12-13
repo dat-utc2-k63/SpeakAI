@@ -583,11 +583,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
 
         centers = [np.array([1.0, 0.0], dtype=np.float32), np.array([0.0, 1.0], dtype=np.float32)]
 
-        # Weak false flip (margin = +0.04 < 0.10) vs clear real short turn (margin = +0.28 >= 0.10)
-        v_weak = np.array([0.678, 0.735], dtype=np.float32)  # cos1 - cos0 ~ 0.057 -> use normalized diff < 0.10
-        # Exact vectors: c0=(1,0), c1=(0,1), margin for cl=1 is e1 - e0
-        # For weak (margin ~ 0.04): e = normalize([0.70, 0.74]) -> e1 - e0 = 0.04 / norm ~ 0.039
-        # For real (margin ~ 0.28): e = normalize([0.55, 0.83]) -> e1 - e0 = 0.28 / norm ~ 0.281
+        # Weak false flip (margin ~ +0.039 < 0.10) vs clear real short turn (margin ~ +0.281 >= 0.10)
         v_weak = np.array([0.70, 0.74], dtype=np.float32)
         v_real = np.array([0.55, 0.83], dtype=np.float32)
 

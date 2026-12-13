@@ -19,7 +19,7 @@ import torch
 import yaml
 
 from data.audio_preprocess import PreprocessConfig
-from data.silence_split import SilenceSplitConfig, export_diarization_clips, split_audio_file
+from data.silence_split import export_diarization_clips, split_audio_file
 from infer.lang_id import is_vietnamese_segment
 
 from infer.pronunciation import Predictor, L2MDDPredictor
@@ -223,12 +223,6 @@ def _is_dependent_fragment(transcript: str) -> bool:
     return False
 
 
-def _is_false_start(transcript: str, duration_sec: float) -> bool:
-    """Returns True if the utterance is a brief aborted start/hesitation (<= 1.2s and <= 2 words)."""
-    words = [w.lower().strip() for w in re.sub(r"[^\w\s']", " ", transcript).split() if w.strip()]
-    return duration_sec <= 1.2 and len(words) <= 2
-
-
 def _has_finite_verb(transcript: str) -> bool:
     """Returns True if the utterance contains a finite verb, auxiliary, or contraction."""
     clean_text = transcript.strip()
@@ -368,9 +362,6 @@ def _avg_scores(items: List[Dict[str, Any]]) -> Dict[str, float]:
 
 def _build_summary(
     sentences: List[Dict[str, Any]],
-    *,
-    filtered_vi: int = 0,
-    **_ignored: Any,
 ) -> Dict[str, Any]:
     """Computes clean summary scores as the natural arithmetic mean of sentence-level criteria."""
     summary_scores = _avg_scores(sentences)
@@ -379,7 +370,6 @@ def _build_summary(
     full_transcript = "\n".join(lines)
 
     scored_count = sum(1 for s in sentences if s.get("scored") is True)
-    vi_count = sum(1 for s in sentences if s.get("is_vietnamese") is True or s.get("language") == "vi")
     unscored_count = len(sentences) - scored_count
 
     # ── Pure arithmetic mean of the 4 IELTS criteria & overall (unrounded, 1 decimal place) ──
@@ -514,7 +504,6 @@ class SpeakingPipeline:
         diar_cfg = self.config.get("diarization") or {}
         vad_thresh = float(diar_cfg.get("vad_threshold_db", -42.0))
         consec_gap = float(diar_cfg.get("consecutive_merge_gap_sec", 2.5))
-        min_sim_thresh = float(diar_cfg.get("min_similarity_threshold", 0.40))
         boundary_win = float(diar_cfg.get("boundary_window_sec", 0.75))
         boundary_step = float(diar_cfg.get("boundary_step_sec", 0.10))
         sw_cont = float(diar_cfg.get("switch_penalty_continuous", 1.45))
@@ -530,7 +519,6 @@ class SpeakingPipeline:
             consecutive_merge_gap_sec=consec_gap,
             step_sec=0.50,
             boundary_step_sec=boundary_step,
-            min_similarity_threshold=min_sim_thresh,
             switch_penalty_continuous=sw_cont,
             switch_penalty_pause=sw_pause,
         )
@@ -1003,7 +991,6 @@ class SpeakingPipeline:
         self.ensure_stage("asr")
         t_asr_start = time.perf_counter()
         candidates: List[Dict[str, Any]] = []
-        filtered_vi = 0
         asr_errors = 0
         vad_skips = 0
         is_student = str(role).lower() == "student"
@@ -1051,8 +1038,6 @@ class SpeakingPipeline:
                     cfg=self._lang_id_cfg,
                     whisper_lang=detected_lang,
                 )
-            if is_vi:
-                filtered_vi += 1
 
             candidates.append({
                 "index": seg["index"],
@@ -1083,7 +1068,7 @@ class SpeakingPipeline:
                 "message": f"{role}: không có câu nói tiếng Anh hợp lệ sau nhận diện",
             }
 
-        # ── Step 2: Conversational Turn Merging (100% synced with diarize_and_transcribe.py) ──
+        # ── Step 2: Conversational Turn Merging ──
         t_merge_start = time.perf_counter()
         if is_student and len(candidates) >= 2:
             from data.audio_preprocess import load_waveform, save_audio_file, PreprocessConfig
@@ -1427,10 +1412,7 @@ class SpeakingPipeline:
             flush=True,
         )
 
-        summary = _build_summary(
-            sentences,
-            filtered_vi=filtered_vi,
-        )
+        summary = _build_summary(sentences)
         return {
             "role": role,
             "scored": score,
@@ -1634,10 +1616,7 @@ class SpeakingPipeline:
                     "words_detail": track.get("words_detail", []),
                 }
                 sentences = [sentence_item]
-                summary = _build_summary(
-                    sentences,
-                    filtered_vi=0,
-                )
+                summary = _build_summary(sentences)
                 student_data = {
                     "role": role,
                     "scored": True,
@@ -1696,7 +1675,6 @@ class SpeakingPipeline:
         # ── Step 1: ASR Transcription Only (Single-Pass, no premature WavLM/L2-MDD) ──
         t_asr_start = time.perf_counter()
         candidates: List[Dict[str, Any]] = []
-        filtered_vi = 0
         asr_errors = 0
         vad_skips = 0
         if use_asr:
@@ -1739,8 +1717,6 @@ class SpeakingPipeline:
                         cfg=self._lang_id_cfg,
                         whisper_lang=detected_lang,
                     )
-                if is_vi:
-                    filtered_vi += 1
 
                 candidates.append({
                     "index": seg["index"],
@@ -1972,10 +1948,7 @@ class SpeakingPipeline:
                 "message": f"{role}: không có lượt nói hợp lệ sau nhận diện",
             }
         else:
-            summary = _build_summary(
-                sentences,
-                filtered_vi=filtered_vi,
-            )
+            summary = _build_summary(sentences)
             student_data = {
                 "role": role,
                 "scored": True,
