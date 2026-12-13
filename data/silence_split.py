@@ -349,18 +349,16 @@ def export_diarization_clips(
             if en > st:
                 other_intervals.append((st, en))
 
-    # Guard margins against other-speaker bleed at turn transitions
-    # Preserve segments whose pre-trim length already met min_duration_sec so short 0.5-0.6s replies aren't dropped
-    guard_margin_sec = 0.05
-    post_trim_min_sec = max(0.52, min_duration_sec - guard_margin_sec * 1.5)
+    # Resolve only genuine overlaps against other-speaker intervals without shaving non-overlapping speech boundaries
+    post_trim_min_sec = min_duration_sec * 0.85
     cleaned_merged: List[tuple[float, float]] = []
     for start, end in merged:
         pre_dur = end - start
         for o_st, o_en in other_intervals:
-            if o_st < start and o_en >= start - guard_margin_sec:
-                start = max(start, o_en + guard_margin_sec)
-            if o_en > end and o_st <= end + guard_margin_sec:
-                end = min(end, o_st - guard_margin_sec)
+            if o_st < start < o_en:
+                start = max(start, o_en)
+            if o_st < end < o_en:
+                end = min(end, o_st)
         if pre_dur >= min_duration_sec and (end - start) >= post_trim_min_sec:
             cleaned_merged.append((start, end))
     merged = cleaned_merged

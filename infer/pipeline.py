@@ -515,18 +515,24 @@ class SpeakingPipeline:
         vad_thresh = float(diar_cfg.get("vad_threshold_db", -42.0))
         consec_gap = float(diar_cfg.get("consecutive_merge_gap_sec", 2.5))
         min_sim_thresh = float(diar_cfg.get("min_similarity_threshold", 0.40))
+        boundary_win = float(diar_cfg.get("boundary_window_sec", 0.75))
+        boundary_step = float(diar_cfg.get("boundary_step_sec", 0.10))
+        sw_cont = float(diar_cfg.get("switch_penalty_continuous", 1.6))
+        sw_pause = float(diar_cfg.get("switch_penalty_pause", 0.6))
         self.diarizer = TwoSpeakerSplitter(
             device=init_diar_device,
             vad_threshold_db=vad_thresh,
             cluster_window_sec=1.5,
-            boundary_window_sec=0.5,
+            boundary_window_sec=boundary_win,
             min_speech_sec=0.25,
             min_segment_sec=0.3,
             merge_gap_sec=0.5,
             consecutive_merge_gap_sec=consec_gap,
             step_sec=0.50,
-            boundary_step_sec=0.15,
+            boundary_step_sec=boundary_step,
             min_similarity_threshold=min_sim_thresh,
+            switch_penalty_continuous=sw_cont,
+            switch_penalty_pause=sw_pause,
         )
 
         # Load Faster-Whisper Transcriber (initialize CUDA context first so to("cpu")/to("cuda") uses fast CT2 cache)

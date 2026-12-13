@@ -55,7 +55,7 @@ class TwoSpeakerSplitter:
         vad: RmsVad | None = None,
         vad_threshold_db: float = -42.0,
         cluster_window_sec: float = 1.5,
-        boundary_window_sec: float = 0.5,
+        boundary_window_sec: float = 0.75,
         min_speech_sec: float = 0.25,
         min_segment_sec: float = 0.3,
         merge_gap_sec: float = 0.5,
@@ -63,6 +63,8 @@ class TwoSpeakerSplitter:
         step_sec: float = 0.5,
         boundary_step_sec: float = 0.1,
         min_similarity_threshold: float = 0.40,
+        switch_penalty_continuous: float = 1.6,
+        switch_penalty_pause: float = 0.6,
     ) -> None:
         self.embedder = embedder or ERes2NetEmbedder(device=device)
         self.vad = vad or RmsVad(threshold_db=vad_threshold_db)
@@ -70,6 +72,8 @@ class TwoSpeakerSplitter:
         self.merge_gap_sec = merge_gap_sec
         self.consecutive_merge_gap_sec = consecutive_merge_gap_sec
         self.min_similarity_threshold = min_similarity_threshold
+        self.switch_penalty_continuous = float(switch_penalty_continuous)
+        self.switch_penalty_pause = float(switch_penalty_pause)
         self.buffer = SlidingWindowBuffer(window_sec=cluster_window_sec, step_sec=step_sec)
         self.boundary_buffer = SlidingWindowBuffer(
             window_sec=boundary_window_sec, 
@@ -246,74 +250,97 @@ class TwoSpeakerSplitter:
             teacher_cluster = None
 
         # ════════════════════════════════════════════════════════════════════
-        # Pass 2: Boundary Refinement — Batch GPU Inference
+        # Pass 2: Boundary Refinement — Energy-Weighted Signed Margin + 2-State Viterbi
         # ════════════════════════════════════════════════════════════════════
         t2 = time.time()
-        all_boundary_windows = self.boundary_buffer.iter_windows(audio)
-        speech_boundary_windows = [w for w in all_boundary_windows if self.vad.is_speech(w.audio, min_ratio=0.1)]
+        frame_len = max(1, int(0.05 * sample_rate))
+        n_frames = max(1, len(audio) // frame_len)
+        trimmed = audio[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(trimmed ** 2, axis=1) + 1e-12)
+        vad_speech = frame_rms > self.vad.threshold_lin
+        # 50ms dilation around active speech frames so edges stay crisp without cross-speaker bleed
+        is_speech = vad_speech.copy()
+        if n_frames > 1:
+            is_speech[:-1] |= vad_speech[1:]
+            is_speech[1:] |= vad_speech[:-1]
 
-        n = len(audio)
-        votes_a = np.zeros(n, dtype=np.float32)
-        votes_b = np.zeros(n, dtype=np.float32)
+        speech_boundary_windows: list[SpeechWindow] = []
+        if n_clusters == 1:
+            states = np.zeros(n_frames, dtype=np.int32)
+        else:
+            all_boundary_windows = self.boundary_buffer.iter_windows(audio)
+            speech_boundary_windows = [
+                w for w in all_boundary_windows if self.vad.is_speech(w.audio, min_ratio=0.15)
+            ]
+            margin_sum = np.zeros(n_frames, dtype=np.float64)
+            weight_sum = np.zeros(n_frames, dtype=np.float64)
 
-        if speech_boundary_windows:
-            # Batch inference: gom tất cả boundary windows → 1 lần GPU forward
-            boundary_audio_list = [w.audio for w in speech_boundary_windows]
-            boundary_embeddings = self.embedder.embed_batch(boundary_audio_list)
+            if speech_boundary_windows:
+                boundary_audio_list = [w.audio for w in speech_boundary_windows]
+                boundary_embeddings = self.embedder.embed_batch(boundary_audio_list)
 
-            for w, emb in zip(speech_boundary_windows, boundary_embeddings):
-                if emb is None:
-                    continue
-                conf_a = float(np.clip(np.dot(emb, centers[0]), 0.0, 1.0))
-                conf_b = float(np.clip(np.dot(emb, centers[1]), 0.0, 1.0))
-                
-                label = 0 if conf_a >= conf_b else 1
-                
-                s, e = w.start_sample, w.end_sample
-                if label == 0:
-                    votes_a[s:e] += conf_a
-                else:
-                    votes_b[s:e] += conf_b
+                for w, emb in zip(speech_boundary_windows, boundary_embeddings):
+                    if emb is None:
+                        continue
+                    margin = float(np.dot(emb, centers[0])) - float(np.dot(emb, centers[1]))
+                    f0 = max(0, w.start_sample // frame_len)
+                    f1 = min(n_frames, max(f0 + 1, (w.end_sample + frame_len - 1) // frame_len))
+                    sr_ratio = float(np.mean(vad_speech[f0:f1])) if f1 > f0 else 0.0
+                    wt = max(0.05, sr_ratio)
+                    seg_len = f1 - f0
+                    tri = (
+                        1.0 - np.abs(np.linspace(-1.0, 1.0, seg_len)) * 0.5
+                        if seg_len > 1
+                        else np.ones(1, dtype=np.float64)
+                    )
+                    margin_sum[f0:f1] += margin * wt * tri
+                    weight_sum[f0:f1] += wt * tri
+
+            obs = np.where(weight_sum > 1e-6, margin_sum / (weight_sum + 1e-9), 0.0)
+            obs_eff = np.where(vad_speech, obs, 0.0)
+            states = self._viterbi_decode_states(
+                obs_eff,
+                vad_speech,
+                p_cont=self.switch_penalty_continuous,
+                p_pause=self.switch_penalty_pause,
+            )
 
         t3 = time.time()
         print(f"[Diarize] Pass 2 Boundary: {len(speech_boundary_windows)} windows embedded in {t3 - t2:.2f}s (batch)")
 
-        stamps = self.vad.get_timestamps(audio, sample_rate=sample_rate)
-        is_speech = np.zeros(n, dtype=bool)
-        pad_samples = int(0.08 * sample_rate)  # 80ms padding prevents cross-speaker transition bleed
-        for stamp in stamps:
-            s_idx = max(0, stamp["start"] - pad_samples)
-            e_idx = min(n, stamp["end"] + pad_samples)
-            is_speech[s_idx:e_idx] = True
-            
-        pred_a = (votes_a >= votes_b) & (votes_a > 0) & is_speech
-        pred_b = (votes_b > votes_a) & is_speech
-        
-        def get_blocks(mask):
-            mask_int = np.concatenate(([0], mask.astype(int), [0]))
-            diff = np.diff(mask_int)
-            starts = np.where(diff == 1)[0]
-            ends = np.where(diff == -1)[0]
-            return starts, ends
-            
-        starts_a, ends_a = get_blocks(pred_a)
-        starts_b, ends_b = get_blocks(pred_b)
-        
+        frame_sec = frame_len / float(sample_rate)
         raw_segments = []
-        for s, e in zip(starts_a, ends_a):
+        cur_state: int | None = None
+        cur_start = 0
+        for t_idx in range(n_frames):
+            if not is_speech[t_idx]:
+                if cur_state is not None:
+                    raw_segments.append({
+                        "start": cur_start * frame_sec,
+                        "end": t_idx * frame_sec,
+                        "cluster": cur_state,
+                    })
+                    cur_state = None
+            else:
+                st_t = int(states[t_idx])
+                if cur_state is None:
+                    cur_state = st_t
+                    cur_start = t_idx
+                elif st_t != cur_state:
+                    raw_segments.append({
+                        "start": cur_start * frame_sec,
+                        "end": t_idx * frame_sec,
+                        "cluster": cur_state,
+                    })
+                    cur_state = st_t
+                    cur_start = t_idx
+        if cur_state is not None:
             raw_segments.append({
-                "start": float(s) / sample_rate,
-                "end": float(e) / sample_rate,
-                "cluster": 0
+                "start": cur_start * frame_sec,
+                "end": n_frames * frame_sec,
+                "cluster": cur_state,
             })
-        for s, e in zip(starts_b, ends_b):
-            raw_segments.append({
-                "start": float(s) / sample_rate,
-                "end": float(e) / sample_rate,
-                "cluster": 1
-            })
-            
-        raw_segments.sort(key=lambda x: x["start"])
+
         raw_segments = [s for s in raw_segments if (s["end"] - s["start"]) >= self.min_segment_sec]
         
         merged_segments = []
@@ -372,6 +399,45 @@ class TwoSpeakerSplitter:
         total_time = time.time() - t0
         print(f"[Diarize] ✅ Total diarization completed in {total_time:.2f}s ({len(final_segments)} segments)")
         return final_segments, teacher_cluster
+
+    @staticmethod
+    def _viterbi_decode_states(
+        obs_eff: np.ndarray,
+        vad_speech: np.ndarray,
+        *,
+        p_cont: float = 1.6,
+        p_pause: float = 0.6,
+        pause_frames: int = 5,
+    ) -> np.ndarray:
+        """Decode optimal 2-speaker state sequence over 50ms frames with gap-aware switch penalties."""
+        n_frames = len(obs_eff)
+        if n_frames == 0:
+            return np.zeros(0, dtype=np.int32)
+        dp = np.zeros((n_frames, 2), dtype=np.float64)
+        ptr = np.zeros((n_frames, 2), dtype=np.int32)
+        dp[0, 0] = float(obs_eff[0])
+        dp[0, 1] = -float(obs_eff[0])
+        silence_run = 0
+        for t in range(1, n_frames):
+            silence_run = silence_run + 1 if not vad_speech[t - 1] else 0
+            p_sw = p_pause if silence_run >= pause_frames else p_cont
+            obs_t = float(obs_eff[t])
+            for s in (0, 1):
+                stay = dp[t - 1, s]
+                switch = dp[t - 1, 1 - s] - p_sw
+                if stay >= switch:
+                    dp[t, s] = stay
+                    ptr[t, s] = s
+                else:
+                    dp[t, s] = switch
+                    ptr[t, s] = 1 - s
+                dp[t, s] += obs_t if s == 0 else -obs_t
+
+        states = np.zeros(n_frames, dtype=np.int32)
+        states[-1] = 0 if dp[-1, 0] >= dp[-1, 1] else 1
+        for t in range(n_frames - 2, -1, -1):
+            states[t] = ptr[t + 1, states[t + 1]]
+        return states
 
     @staticmethod
     def _cluster_centers(embeddings: list[np.ndarray], labels: list[int]) -> list[np.ndarray]:
