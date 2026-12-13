@@ -37,9 +37,8 @@ einops>=0.7.0
 addict>=2.4.0
 # Lưu ý: deepfilternet 0.5.6 khai báo `numpy<2.0` và `packaging<24.0`, xung đột với stack hiện tại.
 # scripts/setup_ubuntu.sh cài appdirs/loguru/deepfilterlib==0.5.6 trước rồi `pip install --no-deps deepfilternet==0.5.6`.
-# Nếu không cài được (thiếu compiler Rust), pipeline tự fallback sang noisereduce.
+# Nếu không cài được (thiếu compiler Rust), diarization/classroom tự fallback sang audio gốc không làm méo giọng.
 # deepfilternet>=0.5.6
-noisereduce>=3.0.0
 
 # --- FastAPI Backend, PostgreSQL & Configuration ---
 fastapi>=0.110.0

@@ -211,7 +211,7 @@ echo "  -> Cài đặt deepfilternet==0.5.6 (--no-deps sau khi cài deps an toà
 (
   "$VENV_PIP" install -c "$TMP_CONSTRAINTS" "appdirs>=1.4,<2.0" "loguru>=0.5" "deepfilterlib==0.5.6" --retries 3 --timeout 60 && \
   "$VENV_PIP" install --no-deps "deepfilternet==0.5.6" --retries 3 --timeout 60
-) || echo "[WARN] Bỏ qua deepfilternet (thiếu wheel/Rust) — pipeline tự dùng noisereduce."
+) || echo "[WARN] Bỏ qua deepfilternet (thiếu wheel/Rust) — pipeline tự dùng audio gốc (không làm méo giọng)."
 rm -f "$TMP_CONSTRAINTS"
 
 echo "  -> Kiểm tra & đăng ký thư viện NVIDIA CUDA 12 / cuDNN 9 (cho faster-whisper)..."
@@ -285,7 +285,7 @@ required = [
     "torch", "torchaudio", "torch_geometric", "faster_whisper", "ctranslate2",
     "transformers", "peft", "accelerate", "huggingface_hub", "modelscope",
     "spacy", "nltk", "wordfreq", "language_tool_python",
-    "fastapi", "uvicorn", "psycopg", "soundfile", "noisereduce", "yaml",
+    "fastapi", "uvicorn", "psycopg", "soundfile", "yaml",
 ]
 missing = []
 for mod in required:
@@ -302,7 +302,7 @@ try:
     import df.enhance  # noqa: F401
     dfn_status = "enabled"
 except Exception as e:
-    dfn_status = f"fallback-noisereduce ({e})"
+    dfn_status = f"disabled ({e})"
 print(f"  -> [OK] torch={torch.__version__} (cuda={torch.cuda.is_available()}) | spaCy=en_core_web_sm | DeepFilterNet={dfn_status}")
 PY
 

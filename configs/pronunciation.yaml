@@ -16,7 +16,6 @@ audio_preprocess:
   target_peak: 0.95
   highpass_hz: 0.0
   denoise: false
-  denoise_prop: 0.75
   speech_normalize: true
   speech_thresh_db: -35.0
   vad_frame_ms: 25.0
@@ -30,12 +29,16 @@ inference:
   max_upload_mb: 300
 
 asr:
-  engine: faster-whisper  # CTranslate2 Whisper Large-v3 (auto int8_float16/float16 CUDA / int8 CPU), Beam Search 5
-  model_name: large-v3
+  engine: faster-whisper  # CTranslate2 Whisper Large-v3-Turbo (float16 CUDA / int8 CPU), Beam Search 5
+  model_name: large-v3-turbo
   language: en
   allowed_languages: [en]
   beam_size: 5
   patience: 1.0
+  temperature: [0.0, 0.2, 0.4]
+  repetition_penalty: 1.05
+  compression_ratio_threshold: 2.2
+  no_repeat_ngram_size: 3
   device: cuda
   compute_type: auto
   torch_dtype: float16

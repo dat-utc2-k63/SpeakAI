@@ -26,7 +26,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from data.audio_preprocess import PreprocessConfig, _denoise as _noisereduce_denoise, load_waveform
+from data.audio_preprocess import PreprocessConfig, load_waveform
 from infer.transcribe import get_transcriber
 from paths import ROOT
 
@@ -110,21 +110,7 @@ def _denoise_classroom_audio(
         denoised = np.concatenate(out_parts) if out_parts else mono
         return denoised.astype(np.float32)
     except Exception as exc:
-        logging.warning("DeepFilterNet unavailable for classroom denoise (%s); reusing audio_preprocess._denoise.", exc)
-
-    # 2. Fallback: reuse existing data.audio_preprocess._denoise (noisereduce) in chunks
-    try:
-        out_parts = []
-        for idx in range(total_chunks):
-            if progress_callback and (idx == 0 or (idx + 1) % 3 == 0 or idx + 1 == total_chunks):
-                progress_callback(f"Đang khử nhiễu nền âm thanh ({idx + 1}/{total_chunks})...")
-            s = idx * chunk_samples
-            e = min(mono.size, s + chunk_samples)
-            seg_t = torch.from_numpy(mono[s:e])
-            reduced_t = _noisereduce_denoise(seg_t, sample_rate, 0.75)
-            out_parts.append(reduced_t.detach().cpu().numpy().astype(np.float32))
-        return np.concatenate(out_parts) if out_parts else mono
-    except Exception:
+        logging.warning("DeepFilterNet unavailable for classroom denoise (%s); returning raw audio without denoise.", exc)
         return mono
 
 
@@ -490,7 +476,7 @@ class ClassroomLanguageAnalyzer:
         mono = _load_mono_16k(audio_path, highpass_hz=cfg.highpass_hz)
         total_audio_sec = round(float(mono.shape[0]) / float(SAMPLE_RATE), 2)
 
-        # 0. Audio Denoising (DeepFilterNet3 -> noisereduce fallback)
+        # 0. Audio Denoising (DeepFilterNet3 -> raw fallback)
         if cfg.enable_denoise and mono.size > 0:
             mono = _denoise_classroom_audio(
                 mono,

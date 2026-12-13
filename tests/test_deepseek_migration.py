@@ -562,7 +562,11 @@ class DeepSeekMigrationTests(unittest.TestCase):
             self.assertAlmostEqual(clips[0]["duration_sec"], 0.4, places=2)
 
         cfg = yaml.safe_load((REPO_ROOT / "configs" / "pronunciation.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["asr"]["model_name"], "large-v3-turbo")
         self.assertEqual(cfg["asr"]["beam_size"], 5)
+        self.assertEqual(cfg["asr"]["temperature"], [0.0, 0.2, 0.4])
+        self.assertAlmostEqual(cfg["asr"]["repetition_penalty"], 1.05)
+        self.assertAlmostEqual(cfg["asr"]["compression_ratio_threshold"], 2.2)
         self.assertAlmostEqual(cfg["sentence_split"]["min_segment_sec"], 0.35)
         self.assertAlmostEqual(cfg["diarization"]["boundary_window_sec"], 0.75)
         self.assertAlmostEqual(cfg["diarization"]["switch_penalty_continuous"], 1.45)
@@ -614,6 +618,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
         import numpy as np
         import torch
         import yaml
+        import data.audio_preprocess as audio_preprocess
         from data.audio_preprocess import PreprocessConfig, preprocess_waveform
 
         cfg = yaml.safe_load((REPO_ROOT / "configs" / "pronunciation.yaml").read_text(encoding="utf-8"))
@@ -621,6 +626,9 @@ class DeepSeekMigrationTests(unittest.TestCase):
         self.assertEqual(float(cfg["audio_preprocess"]["highpass_hz"]), 0.0)
         self.assertTrue(cfg["audio_preprocess"]["peak_normalize"])
         self.assertTrue(cfg["diarization"]["apply_denoise"])
+        self.assertFalse(hasattr(audio_preprocess, "_denoise"))
+        req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+        self.assertNotIn("noisereduce", req_text)
 
         default_cfg = PreprocessConfig()
         self.assertFalse(default_cfg.denoise)
@@ -631,12 +639,8 @@ class DeepSeekMigrationTests(unittest.TestCase):
         t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
         wav = torch.from_numpy((1.07 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32))
         loaded_cfg = PreprocessConfig.from_dict(cfg["audio_preprocess"])
-        with (
-            patch("data.audio_preprocess._denoise") as mock_denoise,
-            patch("data.audio_preprocess._highpass") as mock_highpass,
-        ):
+        with patch("data.audio_preprocess._highpass") as mock_highpass:
             out = preprocess_waveform(wav, sr, loaded_cfg)
-        mock_denoise.assert_not_called()
         mock_highpass.assert_not_called()
         self.assertAlmostEqual(float(out.abs().max()), 0.95, places=2)
 

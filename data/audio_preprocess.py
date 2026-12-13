@@ -1,4 +1,4 @@
-"""Shared audio preprocessing: resample → high-pass → denoise → speech-aware peak normalize."""
+"""Shared audio preprocessing: resample → optional high-pass → speech-aware peak normalize."""
 
 from __future__ import annotations
 
@@ -63,7 +63,6 @@ class PreprocessConfig:
     target_peak: float = 0.95
     highpass_hz: float = 0.0
     denoise: bool = False
-    denoise_prop: float = 0.75
     speech_normalize: bool = True
     speech_thresh_db: float = -35.0
     vad_frame_ms: float = 25.0
@@ -191,16 +190,6 @@ def _peak_normalize(
     return wav * (target / peak)
 
 
-def _denoise(wav: torch.Tensor, sr: int, prop: float) -> torch.Tensor:
-    try:
-        import noisereduce as nr
-
-        y = nr.reduce_noise(y=wav.detach().cpu().numpy(), sr=sr, stationary=True, prop_decrease=prop)
-        return torch.from_numpy(y).to(dtype=wav.dtype, device=wav.device)
-    except ImportError:
-        return wav
-
-
 def preprocess_waveform(
     wav: torch.Tensor,
     sample_rate: int,
@@ -212,8 +201,6 @@ def preprocess_waveform(
     wav = _resample(wav, sample_rate, cfg.sample_rate)
     if cfg.highpass_hz > 0:
         wav = _highpass(wav, cfg.sample_rate, cfg.highpass_hz)
-    if cfg.denoise:
-        wav = _denoise(wav, cfg.sample_rate, cfg.denoise_prop)
     if cfg.peak_normalize:
         speech_mask = None
         if cfg.speech_normalize:
