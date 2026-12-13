@@ -91,6 +91,10 @@ multitask:
 
 scorer:
   phoneme_low_threshold: 1.2
+  p_anchor_raw: 8.15
+  p_anchor_band: 7.30
+  p_slope_high: 0.65
+  p_slope_low: 0.90
   l2_mdd_penalty:
     enabled: true
 

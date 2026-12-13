@@ -138,12 +138,37 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
     # General linguistic pattern checks for common learner errors (zero hardcoded word lists)
     has_doubled_verb = len(re.findall(r"\bis\b", clean_text, re.I)) >= 2 and not (has_subordinate_conjunction or num_subordinate >= 1)
     has_spacy_plural_sv = False
+    has_plural_after_num_err = False
+    plural_cardinal_words = {
+        "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+        "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty",
+        "seventy", "eighty", "ninety", "hundred", "thousand",
+    }
     if doc is not None:
         toks = [tok for tok in doc if not tok.is_space and not tok.is_punct]
         for idx_t in range(len(toks) - 1):
             if toks[idx_t].tag_ in ("NNS", "NNPS") and toks[idx_t + 1].lower_ in ("is", "was"):
                 has_spacy_plural_sv = True
-                break
+            cur_t = toks[idx_t]
+            nxt_t = toks[idx_t + 1]
+            is_gt1_num = False
+            if cur_t.pos_ == "NUM" or cur_t.tag_ == "CD":
+                low_num = cur_t.lower_
+                if low_num in plural_cardinal_words:
+                    is_gt1_num = True
+                elif low_num.isdigit():
+                    try:
+                        is_gt1_num = int(low_num) > 1
+                    except ValueError:
+                        is_gt1_num = False
+            if is_gt1_num and nxt_t.tag_ == "NN" and nxt_t.dep_ != "compound":
+                next_is_head = (
+                    idx_t + 2 >= len(toks)
+                    or toks[idx_t + 2].pos_ not in ("NOUN", "PROPN", "ADJ")
+                )
+                if next_is_head:
+                    has_plural_after_num_err = True
     has_sv_agreement_err = (
         has_spacy_plural_sv
         or bool(re.search(r"\b(they|we|people|these|those)\s+(is|was)\b", clean_text, re.I))
@@ -164,13 +189,13 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
         # Complex sentence with subordinate clause (e.g. because it is bigger than...)
         if has_sv_agreement_err or has_pron_disagree:
             base_gra = 6.0 if has_sv_agreement_err else 6.5
-        elif grammar_errors:
+        elif grammar_errors or has_plural_after_num_err:
             base_gra = 7.0
         else:
             base_gra = 8.5
     elif has_missing_head or has_sv_agreement_err:
         base_gra = 6.0
-    elif has_missing_article or has_doubled_verb:
+    elif has_missing_article or has_doubled_verb or has_plural_after_num_err:
         base_gra = 6.5
     elif is_complete_clause and not grammar_errors:
         base_gra = 8.0
@@ -182,7 +207,7 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
         base_gra = 6.5
 
     # Penalize based on detected grammatical errors
-    err_pen = min(1.5, len(grammar_errors) * 0.5) if not (has_missing_head or has_sv_agreement_err or has_missing_article or has_doubled_verb) else 0.0
+    err_pen = min(1.5, len(grammar_errors) * 0.5) if not (has_missing_head or has_sv_agreement_err or has_missing_article or has_doubled_verb or has_plural_after_num_err) else 0.0
     calc_gra = round_to_half(max(5.5, min(8.5, base_gra - err_pen)))
 
     return {
@@ -193,6 +218,7 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
         "errors": grammar_errors,
         "error_count": len(grammar_errors),
         "has_severe_structural_err": bool(has_missing_head or has_sv_agreement_err),
+        "has_grammar_cap_65": bool(has_missing_head or has_sv_agreement_err or has_missing_article or has_plural_after_num_err),
     }
 
 
@@ -329,7 +355,7 @@ def call_single_llm_assessment(
         "3) Rubric:\n"
         "- FC: 7.5=elaborated/comparative or clarification question; 7.0=direct complete sentence/spelling/list/reason clause; 6.5=pause('...')/self-repair/short 'Because it's <adj>.'/minimal 'It's <num>.' count/undeveloped open reply/sibling-category slip; 6.0=bare NP fragment/omitted head noun/false-start+wrong category.\n"
         "- LR: 7.5-8.0=specific/less-common vocab; 7.0=appropriate topic vocab/spelling/list; 6.5=awkward 'favorite <topic> is <adj>'/very short basic/undeveloped open reply/category slip; 6.0='My favorite is X'/minimal awkward+article error.\n"
-        "- GRA: 8.5=accurate complex/comparative clause; 8.0=accurate simple sentence (including valid zero-article mass/uncountable/color/proper/brand/plural complements, 'I like <color>.', or determiner+singular countable—do NOT downgrade these from 8.0 to 7.0) or spelling; 7.5=accurate list or modal/verb reason clause ('Because they can...'); 7.0=bare list/elliptical question/'Because it's <adj>.'/'My favorite <noun> is <non-color adj>.'; 6.5=missing a/an before ANY singular countable noun, missing -s after number, non-color adj as verb object ('I like <weather/descriptive adj>.'), 'It's <num>.', or undeveloped open fragment; 6.0=S-V error ('<plural> is'), plural-singular mismatch ('<plural>...it's'), omitted head noun ('My favorite/favourite is X'), bare NP fragment, or missing article inside multi-clause sentence.\n"
+        "- GRA: 8.5=accurate complex/comparative clause; 8.0=accurate simple sentence (valid zero-article ONLY for genuine uncountable/mass nouns, plural nouns, colors, or proper/brand names—NEVER for bare singular countable nouns!) or spelling; 7.5=accurate modal/verb reason clause ('Because they can...'); 7.0=elliptical question/'Because it's <adj>.'/'My favorite <noun> is <non-color adj>.'; 6.5=ALWAYS cap at 6.5 for missing a/an/the before ANY bare singular countable noun (e.g., standalone singular animal, fruit, object, or person noun without determiner or plural -s), missing plural -s after number > 1, bare verbless NP list lacking subject+verb ('A, B, and me.'), non-color adj as verb object ('I like <weather/descriptive adj>.'), 'It's <num>.', or undeveloped open fragment; 6.0=S-V error ('<plural> is'), plural-singular mismatch ('<plural>...it's'), omitted head noun ('My favorite/favourite is X'), bare 1-2 word NP fragment, or missing article inside a multi-clause sentence.\n"
         "Return JSON only (omit scorable on normal turns): {\"scores\":[{\"i\":1,\"fc\":7.0,\"lr\":7.0,\"gra\":8.0},{\"i\":2,\"scorable\":false,\"skip_reason\":\"phatic\"}]}"
     )
 
@@ -517,7 +543,7 @@ def evaluate_conversation_linguistics(
         sc = t.setdefault("scores", {})
         p_raw = float(sc.get("p_continuous", sc.get("score_pronunciation", sc.get("accuracy", 7.0))))
         if spk_p_mean is not None and len(p_cont_vals) >= 3:
-            p = round_to_half(0.75 * p_raw + 0.25 * spk_p_mean)
+            p = round_to_half(0.90 * p_raw + 0.10 * spk_p_mean)
         else:
             p = round_to_half(p_raw)
 
@@ -539,7 +565,7 @@ def evaluate_conversation_linguistics(
             final_lr = nlp_lr
             final_fc = round_to_half(fc_acoustic)
 
-        if gra_info.get("has_severe_structural_err"):
+        if gra_info.get("has_severe_structural_err") or gra_info.get("has_grammar_cap_65"):
             final_gra = min(final_gra, 6.5)
 
         # Update turn scores

@@ -692,12 +692,18 @@ class SpeakingPipeline:
             raw_acoustic = float(raw_final if raw_final is not None else (raw_acc if raw_acc is not None else pron_scores.get("total", 8.15)))
 
         # Continuous piecewise-linear psychometric mapping: SpeechOcean 0-10 read-aloud -> IELTS 1-9 band scale
-        # Preserves full dynamic range [1.0..9.0] for weak speakers (<6.5) while applying statistically optimal
-        # regression shrinkage in the typical L2 conversational range [6.5..10.0].
-        if raw_acoustic >= 6.5:
-            cand_p = 7.30 + 0.40 * (raw_acoustic - 8.15)
+        # Preserves full dynamic range [1.0..9.0] across weak and strong speakers while keeping speaker mean anchored.
+        cfg = config or {}
+        anchor_raw = float(cfg.get("p_anchor_raw", 8.15))
+        anchor_band = float(cfg.get("p_anchor_band", 7.30))
+        slope_hi = float(cfg.get("p_slope_high", 0.65))
+        slope_lo = float(cfg.get("p_slope_low", 0.90))
+        knee_raw = 6.5
+        if raw_acoustic >= knee_raw:
+            cand_p = anchor_band + slope_hi * (raw_acoustic - anchor_raw)
         else:
-            cand_p = (7.30 + 0.40 * (6.5 - 8.15)) + 0.80 * (raw_acoustic - 6.5)
+            knee_band = anchor_band + slope_hi * (knee_raw - anchor_raw)
+            cand_p = knee_band + slope_lo * (raw_acoustic - knee_raw)
 
         from infer.hybrid_nlp_scorer import round_to_half
         calibrated_p = round_to_half(max(1.0, min(9.0, cand_p)))

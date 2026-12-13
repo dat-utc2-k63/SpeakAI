@@ -439,6 +439,30 @@ class ReviewRagTests(unittest.TestCase):
                     for tid in created_task_ids:
                         backend_api.tasks.pop(tid, None)
 
+    def test_calibrate_scores_dynamic_range_and_plural_after_number_gra(self):
+        from infer.hybrid_nlp_scorer import analyze_gra_nlp
+        from infer.pipeline import SpeakingPipeline
+
+        hi = SpeakingPipeline.calibrate_scores_with_phonemes({"final": 9.5, "accuracy": 9.5}, [])
+        mid = SpeakingPipeline.calibrate_scores_with_phonemes({"final": 8.15, "accuracy": 8.15}, [])
+        lo = SpeakingPipeline.calibrate_scores_with_phonemes({"final": 6.8, "accuracy": 6.8}, [])
+        vlo = SpeakingPipeline.calibrate_scores_with_phonemes({"final": 5.5, "accuracy": 5.5}, [])
+        self.assertGreaterEqual(hi["p"], 8.0)
+        self.assertEqual(mid["p"], 7.5)
+        self.assertLessEqual(lo["p"], 6.5)
+        self.assertLessEqual(vlo["p"], 5.5)
+
+        err_turn = analyze_gra_nlp("My mom, Dad, three sister, and me.")
+        self.assertTrue(err_turn["has_grammar_cap_65"])
+        self.assertLessEqual(err_turn["gra"], 6.5)
+
+        ok_plural = analyze_gra_nlp("There are three people in my family.")
+        self.assertFalse(ok_plural["has_grammar_cap_65"])
+        self.assertGreaterEqual(ok_plural["gra"], 7.5)
+
+        ok_one = analyze_gra_nlp("I have one cat.")
+        self.assertFalse(ok_one["has_grammar_cap_65"])
+
 
 if __name__ == "__main__":
     unittest.main()
