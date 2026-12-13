@@ -1186,8 +1186,8 @@ class SpeakingPipeline:
                         e_time = nxt["end_sec"]
                         comb_path = output_dir / f"student_turn_merged_{curr['index']:03d}_{nxt['index']:03d}.wav"
 
-                        c_wav = load_waveform(curr["audio"], p_cfg)
-                        n_wav = load_waveform(nxt["audio"], p_cfg)
+                        c_wav = load_waveform(curr["audio"], p_cfg, apply_preprocess=False)
+                        n_wav = load_waveform(nxt["audio"], p_cfg, apply_preprocess=False)
                         if c_wav.dim() == 1:
                             c_wav = c_wav.unsqueeze(0)
                         if n_wav.dim() == 1:
@@ -1779,8 +1779,8 @@ class SpeakingPipeline:
                         or _is_dependent_fragment(nxt_s.get("transcript", ""))
                     ):
                         try:
-                            c_wav = load_waveform(curr_s["audio"], p_cfg_m)
-                            n_wav = load_waveform(nxt_s["audio"], p_cfg_m)
+                            c_wav = load_waveform(curr_s["audio"], p_cfg_m, apply_preprocess=False)
+                            n_wav = load_waveform(nxt_s["audio"], p_cfg_m, apply_preprocess=False)
                             if c_wav.dim() == 1:
                                 c_wav = c_wav.unsqueeze(0)
                             if n_wav.dim() == 1:

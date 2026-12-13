@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Union
 
 import torch
 
-from data.audio_preprocess import PreprocessConfig, frame_rms, load_waveform, save_audio_file, trim_silence_edges
+from data.audio_preprocess import PreprocessConfig, frame_rms, load_waveform, preprocess_waveform, save_audio_file, trim_silence_edges
 
 PathLike = Union[str, Path]
 
@@ -330,7 +330,14 @@ def export_diarization_clips(
 
     preprocess = preprocess or PreprocessConfig()
     track_preprocess = replace(preprocess, denoise=False)
-    wav = load_waveform(source_audio, track_preprocess)
+    wav = load_waveform(source_audio, track_preprocess, apply_preprocess=False)
+    clip_preprocess = replace(
+        track_preprocess,
+        highpass_hz=0.0,
+        denoise=False,
+        peak_normalize=True,
+        speech_normalize=True,
+    )
     sr = track_preprocess.sample_rate
     mono = wav if wav.dim() == 1 else wav.mean(0)
 
@@ -374,6 +381,7 @@ def export_diarization_clips(
         # speech during cross-talk/overlap (e.g. student finishing '...and me' while teacher speaks).
         pass
 
+        clip = preprocess_waveform(clip, sr, clip_preprocess)
         idx = len(exported)
         path = out / f"{prefix}_{idx:03d}.wav"
         save_audio_file(path, clip.unsqueeze(0), sr)
