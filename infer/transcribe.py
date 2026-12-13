@@ -291,7 +291,7 @@ def _resolve_compute_type(
 
 class WhisperTranscriber:
     """
-    Faster-Whisper (CTranslate2) ASR — default: large-v3 (auto int8_float16/float16 on CUDA, int8 on CPU).
+    Faster-Whisper (CTranslate2) ASR — default: large-v3-turbo (float16 on CUDA, int8 on CPU).
     Supports fast VRAM offload/restore via CTranslate2 unload_model(to_cpu=True) / load_model(keep_cache=True).
     """
 
@@ -333,6 +333,14 @@ class WhisperTranscriber:
         self.max_new_tokens = int(max_new_tokens or asr_cfg.get("max_new_tokens", 440))
         self.beam_size = int(asr_cfg.get("beam_size", 5))
         self.patience = float(asr_cfg.get("patience", 1.0))
+        raw_temp = asr_cfg.get("temperature", (0.0, 0.2, 0.4))
+        if isinstance(raw_temp, (list, tuple)):
+            self.temperature: Tuple[float, ...] = tuple(float(x) for x in raw_temp) or (0.0, 0.2, 0.4)
+        else:
+            self.temperature = (float(raw_temp),)
+        self.repetition_penalty = float(asr_cfg.get("repetition_penalty", 1.05))
+        self.compression_ratio_threshold = float(asr_cfg.get("compression_ratio_threshold", 2.2))
+        self.no_repeat_ngram_size = int(asr_cfg.get("no_repeat_ngram_size", 3))
         self._cpu_threads = int(cpu_threads or asr_cfg.get("cpu_threads", 0))
 
         req_compute = compute_type or asr_cfg.get("compute_type") or torch_dtype or asr_cfg.get("torch_dtype") or "auto"
@@ -666,8 +674,10 @@ class WhisperTranscriber:
             "task": "transcribe",
             "beam_size": self.beam_size,
             "patience": self.patience,
-            "temperature": (0.0, 0.2),
-            "no_repeat_ngram_size": 3,
+            "temperature": getattr(self, "temperature", (0.0, 0.2, 0.4)),
+            "repetition_penalty": float(getattr(self, "repetition_penalty", 1.05)),
+            "compression_ratio_threshold": float(getattr(self, "compression_ratio_threshold", 2.2)),
+            "no_repeat_ngram_size": int(getattr(self, "no_repeat_ngram_size", 3)),
             "vad_filter": False,
             "condition_on_previous_text": False,
             "max_new_tokens": eff_max_new,

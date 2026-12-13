@@ -198,7 +198,7 @@ setup_cells.append(code_cell([
     "print('ALL SETUP COMPLETED!')"
 ]))
 
-setup_cells.append(md_cell(["---\n", "### Tải Faster-Whisper Large-v3, WavLM & DeepFilterNet vào Kaggle"]))
+setup_cells.append(md_cell(["---\n", "### Tải Faster-Whisper Large-v3-Turbo, WavLM & DeepFilterNet vào Kaggle"]))
 setup_cells.append(code_cell([
     "import os\n",
     "import torch\n",
@@ -208,7 +208,7 @@ setup_cells.append(code_cell([
     "os.environ['HF_HUB_CACHE'] = '/tmp/hf_cache'\n",
     "\n",
     "TARGET_DIR = '/kaggle/working/SpeakAI-Eval'\n",
-    "WHISPER_DIR = f'{TARGET_DIR}/pretrained_models/faster-whisper-large-v3'\n",
+    "WHISPER_DIR = f'{TARGET_DIR}/pretrained_models/faster-whisper-large-v3-turbo'\n",
     "WAVLM_DIR = f'{TARGET_DIR}/pretrained_models/wavlm-large'\n",
     "\n",
     "def download_model(repo_id, local_dir, ignore_patterns):\n",
@@ -241,8 +241,8 @@ setup_cells.append(code_cell([
     "shutil.rmtree('/tmp/hf_cache', ignore_errors=True)\n",
     "shutil.rmtree('/root/.cache/huggingface', ignore_errors=True)\n",
     "\n",
-    "print('Downloading Faster-Whisper Large-v3 (Systran/faster-whisper-large-v3, offline caching)...')\n",
-    "download_model('Systran/faster-whisper-large-v3', WHISPER_DIR, ['*.h5', '*.ot', '*.msgpack', '*.onnx', '*.mlmodel', '*coreml*', '*.tflite', '*.pb', '*.ckpt'])\n",
+    "print('Downloading Faster-Whisper Large-v3-Turbo (mobiuslabsgmbh/faster-whisper-large-v3-turbo, offline caching)...')\n",
+    "download_model('mobiuslabsgmbh/faster-whisper-large-v3-turbo', WHISPER_DIR, ['*.h5', '*.ot', '*.msgpack', '*.onnx', '*.mlmodel', '*coreml*', '*.tflite', '*.pb', '*.ckpt'])\n",
     "\n",
     "print('Downloading WavLM model (offline caching)...')\n",
     "download_model('microsoft/wavlm-large', WAVLM_DIR, ['*.h5', '*.ot', '*.msgpack', '*.onnx', '*.mlmodel', '*coreml*', '*.tflite', '*.pb', '*.ckpt'])\n",
@@ -260,7 +260,7 @@ setup_cells.append(md_cell([
     "2. Khi quá trình commit hoàn thành, mở notebook **`SpeakAI-Kaggle-Run.ipynb`**.\n",
     "3. Ở cột bên phải (mục **Input**), bấm **+ Add Input** -> chọn tab **Notebook Outputs** (hoặc **Your Work**) -> chọn **`SpeakAI-Kaggle-Setup`**.\n",
     "4. Thêm **Kaggle Secrets** (`LLM_API_KEY` hoặc `DEEPSEEK_API_KEY` cho DeepSeek chính chủ) trong menu **Add-ons -> Secrets**.\n",
-    "5. Toàn bộ model Faster-Whisper Large-v3, WavLM và mã nguồn sẽ xuất hiện trong `/kaggle/input/`, notebook Run sẽ nạp offline trong **3 - 5 giây**!\n"
+    "5. Toàn bộ model Faster-Whisper Large-v3-Turbo, WavLM và mã nguồn sẽ xuất hiện trong `/kaggle/input/`, notebook Run sẽ nạp offline trong **3 - 5 giây**!\n"
 ]))
 
 # =============================================================================
@@ -271,7 +271,7 @@ run_cells.append(md_cell([
     "# SpeakAI-Eval — Inference (Run Only)\n",
     "\n",
     "Notebook này chạy toàn bộ hệ thống đánh giá phát âm và hội thoại IELTS Speaking AI trên Kaggle (GPU NVIDIA T4 x 2 hoặc P100):\n",
-    "- **ASR Engine**: `Faster-Whisper Large-v3` (`Systran/faster-whisper-large-v3`, CTranslate2 int8_float16/float16, Beam Search 5)\n",
+    "- **ASR Engine**: `Faster-Whisper Large-v3-Turbo` (`mobiuslabsgmbh/faster-whisper-large-v3-turbo`, CTranslate2 float16 CUDA / int8 CPU, Beam Search 5)\n",
     "- **Speaker Diarization**: `TwoSpeakerSplitter` (ERes2Net-Large In-Domain Clustering + Dual Reference Role Mapping + DeepFilterNet3)\n",
     "- **Pronunciation Scoring**: `SpeechOcean762` (WavLM-Large + Phoneme Graph Attention GAT)\n",
     "- **Phonological Error Diagnosis**: `L2-MDD` (WavLM-Large + CTC Forced Alignment theo chuẩn ASHA)\n",
@@ -296,7 +296,7 @@ run_cells.append(code_cell([
     "    'faster-whisper>=1.1.0', 'ctranslate2>=4.5.0',\n",
     "    'peft>=0.7.0', 'pyyaml>=6.0.1',\n",
     "    'numpy>=1.24.0', 'scipy>=1.10.0', 'soundfile>=0.12.1', 'nltk>=3.8.1',\n",
-    "    'python-dotenv>=1.0.0', 'deepfilternet', 'noisereduce>=3.0.0',\n",
+    "    'python-dotenv>=1.0.0', 'deepfilternet',\n",
     "    'addict', 'modelscope', 'speechbrain>=1.0.0', 'huggingface_hub>=0.23.0',\n",
     "    'hf-transfer', 'safetensors>=0.4.0', 'fastapi', 'uvicorn',\n",
     "    'python-multipart', 'requests>=2.31.0', 'nest-asyncio',\n",
@@ -409,7 +409,7 @@ run_cells.append(code_cell([
     "            if MODEL_DIR is None: MODEL_DIR = root\n",
     "        if 'infer' in dirs and 'speaker-diarize' in dirs:\n",
     "            if SOURCE_DIR is None: SOURCE_DIR = root\n",
-    "        for w_dir_name in ('faster-whisper-large-v3', 'faster-whisper-large-v3-turbo'):\n",
+    "        for w_dir_name in ('faster-whisper-large-v3-turbo', 'faster-whisper-large-v3'):\n",
     "            if w_dir_name in dirs:\n",
     "                w_cand = os.path.join(root, w_dir_name)\n",
     "                if WHISPER_PATH is None and os.path.isdir(w_cand) and os.path.isfile(os.path.join(w_cand, 'model.bin')) and os.path.isfile(os.path.join(w_cand, 'config.json')):\n",
@@ -437,7 +437,7 @@ run_cells.append(code_cell([
     "if WHISPER_PATH:\n",
     "    print(f'✅ Tìm thấy Faster-Whisper offline tại: {WHISPER_PATH}')\n",
     "else:\n",
-    "    print('ℹ️ Không thấy Faster-Whisper offline — sẽ tự tải Systran/faster-whisper-large-v3 qua hf-transfer.')\n",
+    "    print('ℹ️ Không thấy Faster-Whisper offline — sẽ tự tải mobiuslabsgmbh/faster-whisper-large-v3-turbo qua hf-transfer.')\n",
     "sys.path.insert(0, SOURCE_DIR)\n",
     "sys.path.insert(0, f'{SOURCE_DIR}/speaker-diarize')\n",
     "os.chdir(SOURCE_DIR)\n",
@@ -468,7 +468,7 @@ run_cells.append(code_cell([
     "print(f'Writing runtime config (GPUs detected: {num_gpus}, asr={asr_dev}, score={score_dev})...')\n",
     "with open(f'{SOURCE_DIR}/configs/pronunciation.yaml', 'r', encoding='utf-8') as f:\n",
     "    cfg = yaml.safe_load(f)\n",
-    "whisper_name = WHISPER_PATH if WHISPER_PATH else cfg.get('asr', {}).get('model_name', 'large-v3')\n",
+    "whisper_name = WHISPER_PATH if WHISPER_PATH else cfg.get('asr', {}).get('model_name', 'large-v3-turbo')\n",
     "cfg['asr']['engine'] = 'faster-whisper'\n",
     "cfg['asr']['model_name'] = whisper_name\n",
     "cfg['asr']['device'] = asr_dev\n",
@@ -485,7 +485,7 @@ run_cells.append(code_cell([
     "\n",
     "if num_gpus >= 2:\n",
     "    print('=== KHỞI TẠO PIPELINE PARALLELISM TRÊN 2 GPU (NVIDIA T4 x 2) ===')\n",
-    "    print(f'  GPU 0 ({asr_dev}): Faster-Whisper Large-v3 + TwoSpeakerSplitter (ERes2Net + DFN3) + Registration Embedder')\n",
+    "    print(f'  GPU 0 ({asr_dev}): Faster-Whisper Large-v3-Turbo + TwoSpeakerSplitter (ERes2Net + DFN3) + Registration Embedder')\n",
     "    print(f'  GPU 1 ({score_dev}): SpeechOcean762 (WavLM-large + GAT) + L2-MDD (WavLM-large + CTC)')\n",
     "elif num_gpus == 1:\n",
     "    print(f'=== KHỞI TẠO PIPELINE TRÊN 1 GPU ({asr_dev}) ===')\n",

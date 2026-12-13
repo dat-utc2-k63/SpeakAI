@@ -1,5 +1,5 @@
 # ============================================================
-# SpeakAI-Eval — Python Dependencies
+# SpeakAI-Eval — Local Python Dependencies
 # ============================================================
 # Khuyến nghị Python 3.10 - 3.12.
 # Nếu chạy GPU NVIDIA CUDA, cài PyTorch CUDA trước theo hướng dẫn pytorch.org,
@@ -14,7 +14,7 @@ numpy>=1.24.0
 scipy>=1.10.0
 soundfile>=0.12.1
 
-# --- ASR (Whisper), WavLM & NLP ---
+# --- ASR (Faster-Whisper CTranslate2), WavLM & NLP ---
 faster-whisper>=1.1.0
 ctranslate2>=4.5.0
 transformers>=4.45.0
@@ -25,29 +25,26 @@ nltk>=3.8.1
 spacy>=3.7.0
 wordfreq>=3.1.0
 language-tool-python>=3.4.0
-lingua-language-detector>=2.0.0
 
 # --- Speaker Diarization (ERes2Net) & Denoise ---
-huggingface_hub>=0.23.0
+huggingface_hub>=0.23.0,<3.0
 modelscope>=1.14.0
+datasets>=3.0.0
+pyarrow>=21.0.0
+simplejson>=3.3.0
+sortedcontainers>=1.5.9
+einops>=0.7.0
 addict>=2.4.0
-speechbrain>=1.0.0
-# Lưu ý: DeepFilterNet yêu cầu Rust/Cargo khi build từ source trên Python 3.12+.
-# Nếu thiếu compiler, pipeline tự fallback sang noisereduce.
-deepfilternet>=0.5.6
-noisereduce>=3.0.0
+# Lưu ý: deepfilternet 0.5.6 khai báo `numpy<2.0` và `packaging<24.0`, xung đột với stack hiện tại.
+# scripts/setup_ubuntu.sh cài appdirs/loguru/deepfilterlib==0.5.6 trước rồi `pip install --no-deps deepfilternet==0.5.6`.
+# Nếu không cài được (thiếu compiler Rust), diarization/classroom tự fallback sang audio gốc không làm méo giọng.
+# deepfilternet>=0.5.6
 
-# --- FastAPI Backend & Configuration ---
+# --- FastAPI Backend, PostgreSQL & Configuration ---
 fastapi>=0.110.0
 uvicorn[standard]>=0.27.0
 python-multipart>=0.0.9
 PyYAML>=6.0.1
 python-dotenv>=1.0.0
 requests>=2.31.0
-
-# --- Evaluation & Testing Utilities ---
-pandas>=2.0.0
-matplotlib>=3.7.0
-tqdm>=4.65.0
-httpx>=0.27.0
-
+psycopg[binary]>=3.1.0
