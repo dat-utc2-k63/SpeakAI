@@ -200,9 +200,11 @@ class TwoSpeakerSplitter:
         if not speech_cluster_windows:
             raise ValueError("Không phát hiện giọng nói trong file audio.")
 
-        # Batch inference: gom tất cả speech windows → 1 lần GPU forward
-        cluster_audio_list = [w.audio for w in speech_cluster_windows]
-        cluster_embeddings = self.embedder.embed_batch(cluster_audio_list)
+        # Batch inference: gom tất cả speech windows → 1 lần GPU forward (1x full-audio fbank)
+        if hasattr(self.embedder, "embed_windows_from_audio"):
+            cluster_embeddings = self.embedder.embed_windows_from_audio(audio, speech_cluster_windows, sample_rate)
+        else:
+            cluster_embeddings = self.embedder.embed_batch([w.audio for w in speech_cluster_windows])
 
         # Loại bỏ windows mà embedding extraction thất bại (quá ngắn)
         windows: list[SpeechWindow] = []
@@ -278,8 +280,11 @@ class TwoSpeakerSplitter:
             weight_sum = np.zeros(n_frames, dtype=np.float64)
 
             if speech_boundary_windows:
-                boundary_audio_list = [w.audio for w in speech_boundary_windows]
-                boundary_embeddings = self.embedder.embed_batch(boundary_audio_list)
+                if hasattr(self.embedder, "embed_windows_from_audio"):
+                    boundary_embeddings = self.embedder.embed_windows_from_audio(audio, speech_boundary_windows, sample_rate)
+                else:
+                    boundary_audio_list = [w.audio for w in speech_boundary_windows]
+                    boundary_embeddings = self.embedder.embed_batch(boundary_audio_list)
 
                 for w, emb in zip(speech_boundary_windows, boundary_embeddings):
                     if emb is None:

@@ -463,6 +463,72 @@ class ReviewRagTests(unittest.TestCase):
         ok_one = analyze_gra_nlp("I have one cat.")
         self.assertFalse(ok_one["has_grammar_cap_65"])
 
+    def test_qdrant_initial_seed_migration_file_and_idempotent_seed(self):
+        import json
+        from infer.rag_store import AsrCorrectionRagStore, DEFAULT_RAG_SEED_PATH, is_meaningful_edit
+
+        self.assertTrue(DEFAULT_RAG_SEED_PATH.is_file())
+        data = json.loads(DEFAULT_RAG_SEED_PATH.read_text(encoding="utf-8"))
+        records = data.get("records") or []
+        self.assertGreaterEqual(len(records), 20)
+        for rec in records:
+            self.assertTrue(is_meaningful_edit(rec["asr_before"], rec["human_after"]), msg=f"Bad seed rec: {rec}")
+
+        before_set = {r["asr_before"] for r in records}
+        for excluded in ("I like blue.", "My favorite food is sushi.", "I'm eight years old.", "My favorite drink is."):
+            self.assertNotIn(excluded, before_set)
+
+        fake_client = MagicMock()
+        fake_client.collection_exists.return_value = False
+        fake_client.count.return_value = SimpleNamespace(count=0)
+        store = AsrCorrectionRagStore(client=fake_client, embedder=_FakeEmbedder(), enabled=True)
+
+        seeded_first = store.seed_from_file(DEFAULT_RAG_SEED_PATH, if_empty=True)
+        self.assertEqual(seeded_first, len(records))
+        fake_client.upsert.assert_called_once()
+
+        # Idempotent skip when collection already has points
+        fake_client.collection_exists.return_value = True
+        fake_client.count.return_value = SimpleNamespace(count=len(records))
+        seeded_second = store.seed_from_file(DEFAULT_RAG_SEED_PATH, if_empty=True)
+        self.assertEqual(seeded_second, 0)
+        self.assertEqual(fake_client.upsert.call_count, 1)
+
+    def test_eres2net_embed_windows_from_audio_matches_embed_batch(self):
+        import numpy as np
+        import torch
+
+        diarize_root = str(REPO_ROOT / "speaker-diarize")
+        if diarize_root not in sys.path:
+            sys.path.insert(0, diarize_root)
+        from speaker_diarize.embedding import ERes2NetEmbedder
+        from speaker_diarize.segmentation import SlidingWindowBuffer
+
+        class _StubEResNet(torch.nn.Module):
+            def forward(self, x):
+                # Output fixed-size 16-d features from global mean+std across time
+                m = x[:, :, :16].mean(dim=1)
+                return m + 0.1
+
+        emb = ERes2NetEmbedder.__new__(ERes2NetEmbedder)
+        emb.device = "cpu"
+        emb.sv_pipeline = None
+        emb._raw_model = _StubEResNet().eval()
+
+        sr = 16000
+        t = np.linspace(0, 3.0, 3 * sr, endpoint=False, dtype=np.float32)
+        wav = (0.4 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        windows = SlidingWindowBuffer(window_sec=1.0, step_sec=0.5).iter_windows(wav)
+
+        out_fast = emb.embed_windows_from_audio(wav, windows, sample_rate=sr)
+        out_orig = emb.embed_batch([w.audio for w in windows], sample_rate=sr)
+        self.assertEqual(len(out_fast), len(windows))
+        self.assertEqual(len(out_fast), len(out_orig))
+        for vf, vo in zip(out_fast, out_orig):
+            self.assertEqual(vf.shape, (16,))
+            self.assertAlmostEqual(float(np.linalg.norm(vf)), 1.0, places=5)
+            self.assertGreater(float(np.dot(vf, vo)), 0.999)
+
 
 if __name__ == "__main__":
     unittest.main()

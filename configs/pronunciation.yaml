@@ -34,8 +34,9 @@ asr:
   language: en
   allowed_languages: [en]
   beam_size: 5
+  teacher_beam_size: 2
   patience: 1.0
-  temperature: [0.0, 0.2, 0.4]
+  temperature: [0.0, 0.2]
   repetition_penalty: 1.05
   compression_ratio_threshold: 2.2
   no_repeat_ngram_size: 3

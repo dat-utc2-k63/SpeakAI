@@ -7,13 +7,17 @@ degrades cleanly to a zero-overhead no-op.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import logging
+from pathlib import Path
 import re
 import threading
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 logger = logging.getLogger("asrec.rag")
+
+DEFAULT_RAG_SEED_PATH = Path(__file__).resolve().parent.parent / "db" / "migrations" / "002_qdrant_asr_rag_seed.json"
 
 _STORE_LOCK = threading.Lock()
 _RAG_STORE: Optional["AsrCorrectionRagStore"] = None
@@ -290,6 +294,52 @@ class AsrCorrectionRagStore:
         except Exception as exc:
             logger.warning(f"[RAG] Qdrant upsert notice: {exc}")
             return 0
+
+    def _existing_points_count(self, client: Any) -> int:
+        """Return existing points count in target collection (0 if missing or unknown)."""
+        try:
+            if hasattr(client, "collection_exists") and not client.collection_exists(self.collection):
+                return 0
+            if hasattr(client, "count"):
+                cnt_resp = client.count(collection_name=self.collection, exact=False)
+                return int(getattr(cnt_resp, "count", 0) or 0)
+            if hasattr(client, "get_collection"):
+                col_info = client.get_collection(self.collection)
+                return int(getattr(col_info, "points_count", 0) or 0)
+        except Exception as exc:
+            logger.warning(f"[RAG] points count notice: {exc}")
+        return 0
+
+    def seed_from_file(
+        self,
+        seed_path: Optional[Union[str, Path]] = None,
+        *,
+        if_empty: bool = True,
+    ) -> int:
+        """Idempotently seed initial ASR correction pairs from a migration JSON file."""
+        if not self.enabled:
+            return 0
+        target_path = Path(seed_path) if seed_path is not None else DEFAULT_RAG_SEED_PATH
+        if not target_path.is_file():
+            return 0
+
+        client = self._ensure_client()
+        if client is None:
+            return 0
+
+        if if_empty and self._existing_points_count(client) > 0:
+            return 0
+
+        try:
+            data = json.loads(target_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning(f"[RAG] Failed to parse seed file {target_path}: {exc}")
+            return 0
+
+        records = data.get("records") if isinstance(data, dict) else data
+        if not isinstance(records, list) or not records:
+            return 0
+        return self.upsert_corrections([r for r in records if isinstance(r, dict)])
 
     def retrieve_for_turns(
         self,

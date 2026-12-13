@@ -109,6 +109,7 @@ if [[ -x /usr/local/bin/qdrant && -f "$QDRANT_CFG_FILE" ]]; then
   done
   if [[ "$QDRANT_OK" -eq 1 ]]; then
     echo "  -> Qdrant sẵn sàng (PID=${QDRANT_PID})."
+    "$VENV_PY" "$ROOT_DIR/scripts/seed_qdrant_rag.py" --if-empty || echo "  -> [WARN] Seed Qdrant RAG tạm bỏ qua."
   fi
 else
   echo "  -> [INFO] Chưa cài /usr/local/bin/qdrant hoặc thiếu $QDRANT_CFG_FILE — bỏ qua Qdrant (chạy setup_ubuntu.sh để cài)."

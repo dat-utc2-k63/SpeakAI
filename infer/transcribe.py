@@ -623,6 +623,8 @@ class WhisperTranscriber:
         *,
         language: Optional[str],
         prompt: Optional[str] = None,
+        beam_size: Optional[int] = None,
+        temperature: Optional[Tuple[float, ...]] = None,
     ) -> Tuple[str, str, str, float]:
         self.ensure_loaded()
         orig_wav_np = wav_np
@@ -657,16 +659,20 @@ class WhisperTranscriber:
         else:
             eff_max_new = min(remaining, duration_token_cap)
 
+        eff_beam = max(1, int(self.beam_size if beam_size is None else beam_size))
+        eff_temp = getattr(self, "temperature", (0.0, 0.2)) if temperature is None else tuple(float(t) for t in temperature)
         trans_kw: Dict[str, Any] = {
             "language": language or "en",
             "task": "transcribe",
-            "beam_size": self.beam_size,
+            "beam_size": eff_beam,
+            "best_of": min(2, eff_beam),
             "patience": self.patience,
-            "temperature": getattr(self, "temperature", (0.0, 0.2, 0.4)),
+            "temperature": eff_temp,
             "repetition_penalty": float(getattr(self, "repetition_penalty", 1.05)),
             "compression_ratio_threshold": float(getattr(self, "compression_ratio_threshold", 2.2)),
             "no_repeat_ngram_size": int(getattr(self, "no_repeat_ngram_size", 3)),
             "vad_filter": False,
+            "without_timestamps": orig_duration_sec < 25.0,
             "condition_on_previous_text": False,
             "max_new_tokens": eff_max_new,
         }
@@ -777,7 +783,7 @@ class WhisperTranscriber:
             if (
                 not alt_text
                 and not unprompted_ran
-                and (raw_lp < -0.55 or is_spelling_prompt)
+                and (raw_lp < -0.70 or is_spelling_prompt)
                 and orig_wav_np.ndim == 1
                 and 0 < orig_wav_np.shape[0] < int(28.0 * WHISPER_SR)
             ):
@@ -787,6 +793,8 @@ class WhisperTranscriber:
                 )
                 kw_no_prompt = dict(trans_kw)
                 kw_no_prompt.pop("initial_prompt", None)
+                kw_no_prompt["beam_size"] = min(eff_beam, 2)
+                kw_no_prompt["temperature"] = (0.0,)
                 alt_raw, alt_lp, _ = _exec_transcribe(kw_no_prompt, audio_arr=alt_wav_np)
                 alt_clean = clean_whisper_hallucinations(alt_raw)
                 lp_margin = 0.25 if is_spelling_prompt else 0.15
@@ -809,6 +817,8 @@ class WhisperTranscriber:
         *,
         language_override: Optional[str] = None,
         prompt: Optional[str] = None,
+        beam_size: Optional[int] = None,
+        temperature: Optional[Tuple[float, ...]] = None,
     ) -> Dict[str, Any]:
         """Process 1D float32 numpy waveform and return normalized transcript + metadata."""
         from infer.lang_id import compute_vietnamese_percent, text_looks_vietnamese
@@ -820,6 +830,8 @@ class WhisperTranscriber:
                 wav_np,
                 language=target_mode,
                 prompt=prompt,
+                beam_size=beam_size,
+                temperature=temperature,
             )
             is_vi = used_lang in ("vi", "vie", "vietnamese")
             normalized_text = _normalize_transcript(raw_text, is_vietnamese=is_vi)
@@ -867,6 +879,8 @@ class WhisperTranscriber:
         language: Optional[str] = None,
         skip_vad_check: bool = False,
         prompt: Optional[str] = None,
+        beam_size: Optional[int] = None,
+        temperature: Optional[Tuple[float, ...]] = None,
     ) -> Dict[str, Any]:
         """Transcribe an in-memory 1D mono waveform without temporary file I/O."""
         from infer.lang_id import compute_vietnamese_percent
@@ -904,7 +918,13 @@ class WhisperTranscriber:
         target_mode = (language or ("auto" if self._explicit_auto else self.language) or "en").strip().lower()
 
         if target_mode not in ("auto", "", "none") or wav_np.shape[0] <= chunk_samples:
-            res = self._transcribe_waveform_with_meta(wav_np, language_override=language, prompt=prompt)
+            res = self._transcribe_waveform_with_meta(
+                wav_np,
+                language_override=language,
+                prompt=prompt,
+                beam_size=beam_size,
+                temperature=temperature,
+            )
             res["duration_sec"] = duration_sec
             return res
 
@@ -957,11 +977,20 @@ class WhisperTranscriber:
         *,
         language: Optional[str] = None,
         prompt: Optional[str] = None,
+        beam_size: Optional[int] = None,
+        temperature: Optional[Tuple[float, ...]] = None,
     ) -> Dict[str, Any]:
         """Transcribe audio file and return metadata including detected language."""
         wav, sr = load_audio_file(audio_path)
         wav = wav.mean(0)
-        return self.transcribe_waveform(wav, sample_rate=sr, language=language, prompt=prompt)
+        return self.transcribe_waveform(
+            wav,
+            sample_rate=sr,
+            language=language,
+            prompt=prompt,
+            beam_size=beam_size,
+            temperature=temperature,
+        )
 
     def transcribe(self, audio_path: PathLike, prompt: Optional[str] = None) -> str:
         """Transcribe audio file and return normalized text string."""
@@ -1019,6 +1048,13 @@ def transcribe_audio_with_meta(
     *,
     asr_config: Optional[Dict[str, Any]] = None,
     prompt: Optional[str] = None,
+    beam_size: Optional[int] = None,
+    temperature: Optional[Tuple[float, ...]] = None,
 ) -> Dict[str, Any]:
     """Convenience helper returning transcript with language and detection metadata."""
-    return get_transcriber(asr_config=asr_config).transcribe_with_meta(audio_path, prompt=prompt)
+    return get_transcriber(asr_config=asr_config).transcribe_with_meta(
+        audio_path,
+        prompt=prompt,
+        beam_size=beam_size,
+        temperature=temperature,
+    )

@@ -1,0 +1,174 @@
+{
+  "migration_id": "002_qdrant_asr_rag_seed",
+  "description": "Initial global Qdrant RAG ASR correction pairs from the 5 baseline speaking samples (Du, Duc, Khoa, Sophia, Vinh). Excludes non-error orthographic/color/truncated pairs.",
+  "records": [
+    {
+      "source": "Du #11",
+      "role": "student",
+      "teacher_prompt": "Why do you like the blue whale?",
+      "asr_before": "Because it's big and the other animals that's what.",
+      "human_after": "Because it's bigger than the other animals."
+    },
+    {
+      "source": "Duc #1",
+      "role": "student",
+      "teacher_prompt": "What's your name?",
+      "asr_before": "My name is Duc.",
+      "human_after": "My name is Đức."
+    },
+    {
+      "source": "Duc #3",
+      "role": "student",
+      "teacher_prompt": "How many people are there in your family?",
+      "asr_before": "Uh eighteen.",
+      "human_after": "It's three."
+    },
+    {
+      "source": "Duc #5",
+      "role": "student",
+      "teacher_prompt": "Who are they?",
+      "asr_before": "It's mother father and me.",
+      "human_after": "Mother, father, and me."
+    },
+    {
+      "source": "Duc #8",
+      "role": "student",
+      "teacher_prompt": "What is your favorite drink?",
+      "asr_before": "My favorite drinks is cola.",
+      "human_after": "My favorite drink is cola."
+    },
+    {
+      "source": "Duc #11",
+      "role": "student",
+      "teacher_prompt": "What is your favorite animal?",
+      "asr_before": "My favorite animals is mantis.",
+      "human_after": "My favorite animal is mantis."
+    },
+    {
+      "source": "Khoa #1",
+      "role": "student",
+      "teacher_prompt": "What's your name?",
+      "asr_before": "My name is Quack.",
+      "human_after": "My name is Khoa."
+    },
+    {
+      "source": "Khoa #2",
+      "role": "student",
+      "teacher_prompt": "How do you spell your name?",
+      "asr_before": "K-H-A-O-A.",
+      "human_after": "K-H-O-A."
+    },
+    {
+      "source": "Khoa #5",
+      "role": "student",
+      "teacher_prompt": "What is your favorite fruit?",
+      "asr_before": "My favorite food is leaves.",
+      "human_after": "My favorite food is grape."
+    },
+    {
+      "source": "Khoa #6",
+      "role": "student",
+      "teacher_prompt": "What is your favorite food?",
+      "asr_before": "My favorite of food is rise and meats.",
+      "human_after": "My favorite food is rice and meat."
+    },
+    {
+      "source": "Khoa #7",
+      "role": "student",
+      "teacher_prompt": "What is your favorite drink?",
+      "asr_before": "My favorite drinks is olive juice.",
+      "human_after": "My favorite drinks is orange juice."
+    },
+    {
+      "source": "Khoa #8",
+      "role": "student",
+      "teacher_prompt": "What is your favorite color?",
+      "asr_before": "My favorite color is slip.",
+      "human_after": "My favorite color is red."
+    },
+    {
+      "source": "Khoa #9",
+      "role": "student",
+      "teacher_prompt": "What is your favorite weather?",
+      "asr_before": "My favorite weather is minne.",
+      "human_after": "My favorite weather is windy."
+    },
+    {
+      "source": "Khoa #10, Sophia #11",
+      "role": "student",
+      "teacher_prompt": "What is your favorite animal?",
+      "asr_before": "My favorite animal is cats.",
+      "human_after": "My favorite animal is cat."
+    },
+    {
+      "source": "Sophia #2",
+      "role": "student",
+      "teacher_prompt": "How do you spell your name?",
+      "asr_before": "S-O-P-S-A-A.",
+      "human_after": "S-O-P-H-I-A."
+    },
+    {
+      "source": "Sophia #5",
+      "role": "student",
+      "teacher_prompt": "What is your favorite fruit?",
+      "asr_before": "Fruit or food.",
+      "human_after": "Food or fruit?"
+    },
+    {
+      "source": "Sophia #7",
+      "role": "student",
+      "teacher_prompt": "What is your favorite food?",
+      "asr_before": "Favorite food is sushi.",
+      "human_after": "My favorite food is sushi."
+    },
+    {
+      "source": "Vinh #1",
+      "role": "student",
+      "teacher_prompt": "What's your name?",
+      "asr_before": "My name is Vinny.",
+      "human_after": "My name is Vinh."
+    },
+    {
+      "source": "Vinh #2",
+      "role": "student",
+      "teacher_prompt": "How do you spell your name?",
+      "asr_before": "V-I-N-I.",
+      "human_after": "V-I-N-H."
+    },
+    {
+      "source": "Vinh #5",
+      "role": "student",
+      "teacher_prompt": "Can you say a full sentence? There are...",
+      "asr_before": "There are sick people in my family.",
+      "human_after": "There are six people in my family."
+    },
+    {
+      "source": "Vinh #6",
+      "role": "student",
+      "teacher_prompt": "Who are they?",
+      "asr_before": "Mom, dad, and sister.",
+      "human_after": "My mom, Dad, three sister, and me."
+    },
+    {
+      "source": "Vinh #7",
+      "role": "student",
+      "teacher_prompt": "What is your favorite fruit?",
+      "asr_before": "My favorite fruit is guacamole.",
+      "human_after": "My favorite fruit is watermelon."
+    },
+    {
+      "source": "Vinh #12",
+      "role": "student",
+      "teacher_prompt": "What is your favorite animal?",
+      "asr_before": "My favorite animal is a lion.",
+      "human_after": "My favorite animal is lion."
+    },
+    {
+      "source": "Vinh #13",
+      "role": "student",
+      "teacher_prompt": "Why do you like lions?",
+      "asr_before": "Lion lion and because it's strong it's strong.",
+      "human_after": "I like lion because it's strong."
+    }
+  ]
+}

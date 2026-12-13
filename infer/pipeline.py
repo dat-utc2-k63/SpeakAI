@@ -992,6 +992,11 @@ class SpeakingPipeline:
         asr_errors = 0
         vad_skips = 0
         is_student = str(role).lower() == "student"
+        seg_beam = None
+        seg_temp = None
+        if not is_student:
+            seg_beam = int((self._asr_cfg or {}).get("teacher_beam_size", 2))
+            seg_temp = (0.0,)
 
         for seg in segments:
             s_prompt = None
@@ -1001,7 +1006,13 @@ class SpeakingPipeline:
                 )
 
             try:
-                meta = transcribe_audio_with_meta(seg["path"], asr_config=self._asr_cfg, prompt=s_prompt)
+                meta = transcribe_audio_with_meta(
+                    seg["path"],
+                    asr_config=self._asr_cfg,
+                    prompt=s_prompt,
+                    beam_size=seg_beam,
+                    temperature=seg_temp,
+                )
                 clean_tr = meta.get("text", "").strip()
                 raw_tr = meta.get("raw_text", "").strip()
                 alt_tr = meta.get("alt_text", "").strip()
