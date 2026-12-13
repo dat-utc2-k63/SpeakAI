@@ -120,16 +120,17 @@ def post_llm_chat_completion(
         return "".join(parts).strip(), resp.status_code, None
 
 
-TIMELINE_SYSTEM_PROMPT = """English ASR post-editor for Teacher (T) and ESL Student (S) lines ("id|T or S|text").
+TIMELINE_SYSTEM_PROMPT = """English ASR post-editor for Teacher (T) and ESL Student (S) lines ("id|T or S|text", optional "[alt: ...]").
 Use full dialogue context (T questions, recaps, and S adjacent turns) to fix ONLY clear Whisper acoustic errors:
+- Secondary decode ("[alt: ...]"): when present, it is an unprompted Whisper decode of the same audio; use it ONLY if it is clearly more intelligible or contextually faithful than the primary text (never pick a more garbled decode, and NEVER output "[alt: ...]").
 - Teacher-echo repair: if S has a garbled/nonsensical span (or heavily garbled line) and the following T turn directly echoes/recaps what S said (e.g. "you like X because Y"), reconstruct only the corrupted span from phonetic clues + T's echo while keeping S's learner grammar.
-- One-way name-from-spelling: NEVER rewrite a letter-by-letter spelling turn (e.g. "D-U-C.") to match a spoken name. Conversely, when S says "My name is <X>" and immediately answers a spelling question with a clean letter spelling (e.g. "D-U."), replace "<X>" with that spelled name (capitalized) if "<X>" is an accent/phonetic ASR variant of it.
-- Strict phonetic minimal-pair repair: ONLY replace an impossible/out-of-category word (or impossible duplicate clarification "X or X?") when the fix is BOTH contextually required AND closely phonetically similar to the ASR words. NEVER substitute an unrelated word that does not sound similar, and NEVER invent or guess an unmentioned number or age.
+- One-way name-from-spelling: NEVER rewrite a letter-by-letter spelling turn (e.g. "D-U-C.") to match a spoken name. Conversely, when S says "My name is <X>" and immediately answers a spelling question with a clean letter spelling (e.g. "D-U."), replace "<X>" with those spelled letters (capitalized, no hyphens) if "<X>" is an accent/phonetic variant; never replace S's spoken name with a Teacher's misheard name when S's spoken name already matches S's spelled letters.
+- Strict phonetic minimal-pair repair: ONLY replace an impossible/out-of-category word (or impossible duplicate clarification "X or X?") when the fix is BOTH contextually required AND closely phonetically similar to the ASR words. NEVER substitute an unrelated word that does not sound similar, and NEVER copy a number or age from a different question's turn.
 Preserve ALL genuine learner grammar/vocab errors (missing a/an, missing -s, S-V/pronoun mismatch, "My favorite is X", bare adj objects, "..." pauses, plausible word confusions). Never paraphrase or expand.
 Return JSON of changed turns only: {"corrections":[{"id":1,"text":"..."}]}"""
 
-SEQUENCE_SYSTEM_PROMPT = """English ASR post-editor for [{"id":1,"q":"optional","a":"transcript"}].
-Use q and context to fix ONLY clear Whisper acoustic errors, homophones, and letter spellings ("A-N-N-A.").
+SEQUENCE_SYSTEM_PROMPT = """English ASR post-editor for [{"id":1,"q":"optional","a":"transcript","alt":"optional"}].
+Use q, optional alt Whisper decode, and context to fix ONLY clear Whisper acoustic errors, homophones, and letter spellings ("A-N-N-A."); never output "[alt: ...]".
 Preserve ALL learner grammar/vocab errors (missing a/an, missing -s, S-V errors, "..." pauses); never paraphrase or expand.
 Return JSON of changed turns only: {"corrections":[{"id":1,"text":"..."}]}"""
 
@@ -169,6 +170,12 @@ def deterministic_clean_transcript(text: str, teacher_prompt: Optional[str] = No
     if not is_spelling and s.isupper() and len(s) > 2:
         s = s[0].upper() + s[1:].lower()
         s = re.sub(r"\bi('m|'ll|'ve|'d)?\b", lambda m: "I" + (m.group(1) or ""), s)
+    # Capitalize an all-lowercase single name right after "My name is " (general English orthography)
+    s = re.sub(
+        r"^(My name is )([a-z]{2,})([.!?]?)$",
+        lambda m: f"{m.group(1)}{m.group(2).capitalize()}{m.group(3)}",
+        s,
+    )
     if not s.endswith((".", "!", "?")):
         s += "."
     return s
@@ -183,8 +190,59 @@ def _normalize_role_tag(raw_role: Any) -> Optional[str]:
     return None
 
 
-def _is_plausible_correction(orig: str, cand: str) -> bool:
-    """Reject empty, explanatory, or runaway LLM rewrites while permitting short homophone/spelling fixes."""
+def _is_new_question_turn(text: str) -> bool:
+    """Detect whether a Teacher turn introduces a new question vs a short backchannel or echo."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if s.endswith("?"):
+        return True
+    words = re.findall(r"[A-Za-z0-9']+", s.lower())
+    if len(words) < 3:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:what|what's|who|where|when|why|how|which|do you|are you|can you|is your|tell me)\b",
+            s,
+            re.I,
+        )
+    )
+
+
+_NUMBER_WORD_CANON = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14", "fifteen": "15",
+    "sixteen": "16", "seventeen": "17", "eighteen": "18", "nineteen": "19", "twenty": "20",
+    "thirty": "30", "forty": "40", "fifty": "50", "sixty": "60",
+    "seventy": "70", "eighty": "80", "ninety": "90",
+}
+
+
+def _strip_alt_annotation(text: str) -> str:
+    return re.sub(r"\s*\[alt:.*?\]\s*", " ", (text or "")).strip()
+
+
+def _extract_number_tokens(text: str) -> set[str]:
+    nums: set[str] = set()
+    for tok in re.findall(r"[A-Za-z0-9]+", (text or "").lower()):
+        if tok.isdigit():
+            nums.add(str(int(tok)))
+        elif tok in _NUMBER_WORD_CANON:
+            nums.add(_NUMBER_WORD_CANON[tok])
+    return nums
+
+
+def _is_plausible_correction(
+    orig: str,
+    cand: str,
+    *,
+    alt: str = "",
+    prev_teacher_text: str = "",
+    next_teacher_text: str = "",
+    other_student_numbers: Optional[set[str]] = None,
+) -> bool:
+    """Reject empty, explanatory, runaway, phantom-spelling, cross-turn borrowed, or spelling-mutating rewrites."""
     if not cand or cand.startswith(("{", "[")):
         return False
     if cand == orig:
@@ -196,6 +254,31 @@ def _is_plausible_correction(orig: str, cand: str) -> bool:
     max_words = max(len(orig_words) * 2 + 4, len(orig_words) + 8)
     if len(cand_words) > max_words:
         return False
+
+    # Phantom-spelling guard: never turn an ordinary phrase into hyphenated letters when teacher didn't ask to spell
+    if (
+        normalize_letter_spelling(orig) is None
+        and normalize_letter_spelling(cand) is not None
+        and prev_teacher_text.strip()
+        and not re.search(r"\b(?:spell(?:ing)?|letter|letters)\b", prev_teacher_text, re.I)
+    ):
+        return False
+
+    # Spelling-letter preservation guard: never introduce brand-new letters outside primary/alt acoustic decodes
+    if normalize_letter_spelling(orig) is not None and normalize_letter_spelling(cand) is not None:
+        allowed_letters = set(re.findall(r"[A-Z]", orig.upper())) | set(re.findall(r"[A-Z]", (alt or "").upper()))
+        cand_letters = set(re.findall(r"[A-Z]", cand.upper()))
+        if cand_letters - allowed_letters:
+            return False
+
+    # Cross-turn number-borrowing guard: block copying a number/age from another student turn
+    if other_student_numbers:
+        cand_nums = _extract_number_tokens(cand)
+        local_nums = _extract_number_tokens(orig) | _extract_number_tokens(alt) | _extract_number_tokens(next_teacher_text)
+        introduced_nums = cand_nums - local_nums
+        if introduced_nums & other_student_numbers:
+            return False
+
     return True
 
 
@@ -298,9 +381,12 @@ class AsrErrorCorrector:
             raw = t.get("raw_transcript", t.get("transcript", t.get("t", "")))
             tp = t.get("teacher_prompt", "")
             det = deterministic_clean_transcript(raw, tp)
+            alt_raw = (t.get("alt_transcript") or t.get("alt") or "").strip()
+            alt_det = deterministic_clean_transcript(alt_raw, tp) if alt_raw else ""
             item["turn_id"] = int(t.get("turn_id", idx))
             item["raw_transcript"] = raw
             item["transcript"] = det
+            item["alt_transcript"] = alt_det
             results.append(item)
 
         if not self.enable_llm or not self.api_key or not self.endpoint:
@@ -309,16 +395,25 @@ class AsrErrorCorrector:
         is_timeline = any(_normalize_role_tag(t.get("role")) is not None for t in results)
         timeline_lines: List[str] = []
         items_payload = []
+        norm_cmp = lambda s: re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
         for idx, t in enumerate(results, start=1):
             tid = int(t.get("turn_id", idx))
             txt = (t.get("transcript") or t.get("raw_transcript") or "").strip().replace("\n", " ")
             if not txt:
                 continue
+            alt_txt = (t.get("alt_transcript") or "").strip().replace("\n", " ")
+            has_distinct_alt = bool(alt_txt and norm_cmp(alt_txt) != norm_cmp(txt))
             if is_timeline:
                 role_tag = _normalize_role_tag(t.get("role")) or "S"
-                timeline_lines.append(f"{tid}|{role_tag}|{txt}")
+                line = f"{tid}|{role_tag}|{txt}"
+                if has_distinct_alt:
+                    line += f" [alt: {alt_txt}]"
+                timeline_lines.append(line)
             else:
                 row: Dict[str, Any] = {"id": tid, "a": txt}
+                if has_distinct_alt:
+                    row["alt"] = alt_txt
                 q_str = (t.get("teacher_prompt") or "").strip()
                 if q_str:
                     row["q"] = q_str
@@ -334,6 +429,20 @@ class AsrErrorCorrector:
                 return results
             system_prompt = SEQUENCE_SYSTEM_PROMPT
             user_content = json.dumps(items_payload, ensure_ascii=False, separators=(",", ":"))
+
+        # Precompute question-group scoping and per-turn student number tokens for deterministic guards
+        turn_groups: List[int] = []
+        student_turn_nums: List[set[str]] = []
+        cur_grp = 0
+        for idx, t in enumerate(results):
+            role_tag = _normalize_role_tag(t.get("role"))
+            if role_tag == "T" and _is_new_question_turn(t.get("transcript", "")):
+                cur_grp += 1
+            turn_groups.append(cur_grp)
+            if role_tag != "T":
+                student_turn_nums.append(_extract_number_tokens(t.get("transcript", "")))
+            else:
+                student_turn_nums.append(set())
 
         import requests
 
@@ -370,14 +479,46 @@ class AsrErrorCorrector:
                         if isinstance(x, dict) and "id" in x:
                             val = x.get("text", x.get("corrected", ""))
                             if isinstance(val, str) and val.strip():
-                                try:
-                                    corr_map[int(x["id"])] = val.strip()
-                                except (TypeError, ValueError):
-                                    pass
+                                cleaned_val = _strip_alt_annotation(val)
+                                if cleaned_val:
+                                    try:
+                                        corr_map[int(x["id"])] = cleaned_val
+                                    except (TypeError, ValueError):
+                                        pass
                     for idx, t in enumerate(results, start=1):
                         tid = int(t.get("turn_id", idx))
                         new_val = corr_map.get(tid)
-                        if new_val and _is_plausible_correction(t.get("transcript", ""), new_val):
+                        if not new_val:
+                            continue
+                        prev_t_txt = ""
+                        for prv_r in reversed(results[: idx - 1]):
+                            if _normalize_role_tag(prv_r.get("role")) == "T":
+                                prev_t_txt = prv_r.get("transcript", "")
+                                break
+                        if not prev_t_txt:
+                            prev_t_txt = str(t.get("teacher_prompt", "") or "")
+                        next_t_txt = ""
+                        for nxt_r in results[idx:]:
+                            if _normalize_role_tag(nxt_r.get("role")) == "T":
+                                next_t_txt = nxt_r.get("transcript", "")
+                                break
+                        g = turn_groups[idx - 1]
+                        same_group_nums: set[str] = set()
+                        other_nums: set[str] = set()
+                        for j_idx, nset in enumerate(student_turn_nums):
+                            if turn_groups[j_idx] == g:
+                                same_group_nums |= nset
+                            else:
+                                other_nums |= nset
+                        other_nums -= same_group_nums
+                        if _is_plausible_correction(
+                            t.get("transcript", ""),
+                            new_val,
+                            alt=t.get("alt_transcript", ""),
+                            prev_teacher_text=prev_t_txt,
+                            next_teacher_text=next_t_txt,
+                            other_student_numbers=other_nums,
+                        ):
                             spelled_val = normalize_letter_spelling(new_val, teacher_prompt=t.get("teacher_prompt"))
                             t["transcript"] = spelled_val if spelled_val is not None else new_val
                     return results
