@@ -8,7 +8,7 @@ L2-MDD provides full-phoneme error scanning with ASHA distinctive articulatory r
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import torch
 
@@ -112,12 +112,7 @@ def phones_to_word_ipa(phones: List[str]) -> str:
     return f"/{''.join(parts)}/"
 
 
-from .asha_phonology import (
-    ASHAPhonologicalAnalyzer,
-    ASHADiagnosis,
-    get_features,
-    ArticulatoryFeatures,
-)
+from .asha_phonology import get_features
 
 
 def _get_phoneme_tip(phoneme: str) -> str:

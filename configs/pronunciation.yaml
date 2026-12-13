@@ -113,7 +113,6 @@ sentence_split:
 diarization:
   vad_threshold_db: -42.0
   consecutive_merge_gap_sec: 2.5
-  min_similarity_threshold: 0.40
   boundary_window_sec: 0.75
   boundary_step_sec: 0.10
   switch_penalty_continuous: 1.45

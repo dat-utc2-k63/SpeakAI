@@ -16,10 +16,8 @@ Hybrid NLP & LLM Evaluator for IELTS Speaking criteria:
 from __future__ import annotations
 
 import json
-import math
-import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -89,7 +87,6 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
     is_complete_clause = False
     has_subject = False
     has_finite_verb = False
-    tree_depth = 1
 
     is_spelling = (
         (all(len(w) == 1 for w in words) and num_words >= 2)
@@ -157,7 +154,6 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
         "determiner" in str(m.get("message", "")).lower() or "article" in str(m.get("message", "")).lower()
         for m in grammar_errors
     )
-    has_adj_obj = False
 
     if is_spelling:
         base_gra = 8.0
@@ -174,7 +170,7 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
             base_gra = 8.5
     elif has_missing_head or has_sv_agreement_err:
         base_gra = 6.0
-    elif has_missing_article or has_adj_obj or has_doubled_verb:
+    elif has_missing_article or has_doubled_verb:
         base_gra = 6.5
     elif is_complete_clause and not grammar_errors:
         base_gra = 8.0
@@ -186,7 +182,7 @@ def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
         base_gra = 6.5
 
     # Penalize based on detected grammatical errors
-    err_pen = min(1.5, len(grammar_errors) * 0.5) if not (has_missing_head or has_sv_agreement_err or has_missing_article or has_adj_obj or has_doubled_verb) else 0.0
+    err_pen = min(1.5, len(grammar_errors) * 0.5) if not (has_missing_head or has_sv_agreement_err or has_missing_article or has_doubled_verb) else 0.0
     calc_gra = round_to_half(max(5.5, min(8.5, base_gra - err_pen)))
 
     return {

@@ -343,7 +343,6 @@ def export_diarization_clips(
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    min_samples = int(min_duration_sec * sr)
     exported: List[Dict[str, Any]] = []
 
     # Thu thập dải thời gian của người nói khác để triệt tiêu dính cắt (Mute other-speaker bleed)
@@ -376,10 +375,6 @@ def export_diarization_clips(
         clip = mono[s:e].clone()
         if clip.numel() < int(post_trim_min_sec * sr):
             continue
-
-        # Muting intervening other_intervals was removed because it destroys target speaker
-        # speech during cross-talk/overlap (e.g. student finishing '...and me' while teacher speaks).
-        pass
 
         clip = preprocess_waveform(clip, sr, clip_preprocess)
         idx = len(exported)
