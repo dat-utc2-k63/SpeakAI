@@ -144,6 +144,9 @@ class DeepSeekMigrationTests(unittest.TestCase):
         self.assertEqual(deterministic_clean_transcript("My name is Du."), "My name is Du.")
         self.assertEqual(deterministic_clean_transcript("My name is duc."), "My name is Duc.")
         self.assertEqual(deterministic_clean_transcript("My name is sophia."), "My name is Sophia.")
+        self.assertEqual(deterministic_clean_transcript("My name is D-U."), "My name is Du.")
+        self.assertEqual(deterministic_clean_transcript("My name is A-N-N-A."), "My name is Anna.")
+        self.assertEqual(deterministic_clean_transcript("My name is D U."), "My name is Du.")
 
     def test_hybrid_scorer_parses_json_object_and_passes_params(self):
         from infer.hybrid_nlp_scorer import call_single_llm_assessment, evaluate_conversation_linguistics
@@ -502,6 +505,114 @@ class DeepSeekMigrationTests(unittest.TestCase):
             self.assertAlmostEqual(clips[0]["end_sec"], 2.1, places=3)
             exported_wav, _ = sf.read(clips[0]["path"], dtype="float32")
             self.assertGreaterEqual(float(np.max(np.abs(exported_wav))), 0.85)
+
+    def test_v16_short_turn_bye_bye_and_dehyphenated_llm_name(self):
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+        import yaml
+        from data.audio_preprocess import PreprocessConfig
+        from data.silence_split import export_diarization_clips
+        from infer.asr_error_correction import AsrErrorCorrector
+        from infer.transcribe import clean_whisper_hallucinations
+
+        self.assertEqual(clean_whisper_hallucinations("Bye bye."), "Bye bye.")
+        self.assertEqual(clean_whisper_hallucinations("Thank you for watching."), "")
+
+        corrector = AsrErrorCorrector(
+            endpoint="https://api.deepseek.com/chat/completions",
+            model="deepseek-flash",
+            api_key="sk-test",
+            enable_llm=True,
+        )
+        turns = [
+            {"turn_id": 1, "role": "T", "transcript": "What's your name?"},
+            {"turn_id": 2, "role": "S", "transcript": "My name is Yu."},
+            {"turn_id": 3, "role": "T", "transcript": "How do you spell your name?"},
+            {"turn_id": 4, "role": "S", "transcript": "D-U."},
+        ]
+        with patch(
+            "infer.asr_error_correction.post_llm_chat_completion",
+            return_value=('{"corrections":[{"id":2,"text":"My name is D-U."}]}', 200, None),
+        ):
+            out = corrector.correct_turns(turns)
+        self.assertEqual(out[1]["transcript"], "My name is Du.")
+        self.assertEqual(out[3]["transcript"], "D-U.")
+
+        sr = 16000
+        t = np.linspace(0, 3.0, 3 * sr, endpoint=False, dtype=np.float32)
+        wav = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        segs = [
+            {"speaker": "Teacher", "start": 0.0, "end": 1.5},
+            {"speaker": "Student", "start": 1.5, "end": 1.9},
+            {"speaker": "Teacher", "start": 1.9, "end": 3.0},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src = td_path / "conv_short.wav"
+            sf.write(str(src), wav, sr)
+            clips = export_diarization_clips(
+                src,
+                segs,
+                td_path / "clips",
+                "Student",
+                PreprocessConfig(denoise=False),
+            )
+            self.assertEqual(len(clips), 1)
+            self.assertAlmostEqual(clips[0]["duration_sec"], 0.4, places=2)
+
+        cfg = yaml.safe_load((REPO_ROOT / "configs" / "pronunciation.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["asr"]["beam_size"], 5)
+        self.assertAlmostEqual(cfg["sentence_split"]["min_segment_sec"], 0.35)
+        self.assertAlmostEqual(cfg["diarization"]["boundary_window_sec"], 0.75)
+        self.assertAlmostEqual(cfg["diarization"]["switch_penalty_continuous"], 1.45)
+        self.assertAlmostEqual(cfg["diarization"]["switch_penalty_pause"], 0.55)
+
+    def test_verify_short_sandwiched_turns_filters_false_flip_and_keeps_real_turn(self):
+        import numpy as np
+
+        diarize_root = str(REPO_ROOT / "speaker-diarize")
+        if diarize_root not in sys.path:
+            sys.path.insert(0, diarize_root)
+        from speaker_diarize.pipeline import TwoSpeakerSplitter
+
+        sp = TwoSpeakerSplitter.__new__(TwoSpeakerSplitter)
+        sp.short_turn_max_sec = 1.3
+        sp.short_turn_min_margin = 0.10
+        sp.merge_gap_sec = 0.5
+
+        centers = [np.array([1.0, 0.0], dtype=np.float32), np.array([0.0, 1.0], dtype=np.float32)]
+
+        # Weak false flip (margin = +0.04 < 0.10) vs clear real short turn (margin = +0.28 >= 0.10)
+        v_weak = np.array([0.678, 0.735], dtype=np.float32)  # cos1 - cos0 ~ 0.057 -> use normalized diff < 0.10
+        # Exact vectors: c0=(1,0), c1=(0,1), margin for cl=1 is e1 - e0
+        # For weak (margin ~ 0.04): e = normalize([0.70, 0.74]) -> e1 - e0 = 0.04 / norm ~ 0.039
+        # For real (margin ~ 0.28): e = normalize([0.55, 0.83]) -> e1 - e0 = 0.28 / norm ~ 0.281
+        v_weak = np.array([0.70, 0.74], dtype=np.float32)
+        v_real = np.array([0.55, 0.83], dtype=np.float32)
+
+        class _StubEmbedder:
+            def embed_batch(self, chunks):
+                self.n_chunks = len(chunks)
+                return [v_weak, v_real]
+
+        sp.embedder = _StubEmbedder()
+        audio = np.zeros(int(12.0 * 16000), dtype=np.float32)
+        segs = [
+            {"start": 0.0, "end": 2.0, "cluster": 0},
+            {"start": 2.0, "end": 3.0, "cluster": 1},   # weak false flip
+            {"start": 3.0, "end": 6.0, "cluster": 0},
+            {"start": 6.0, "end": 6.7, "cluster": 1},   # real short turn
+            {"start": 6.7, "end": 9.0, "cluster": 0},
+        ]
+        out = sp._verify_short_sandwiched_turns(audio, 16000, segs, centers)
+        self.assertEqual(sp.embedder.n_chunks, 2)
+        self.assertEqual(len(out), 3)
+        self.assertEqual([(round(s["start"], 1), round(s["end"], 1), s["cluster"]) for s in out], [
+            (0.0, 6.0, 0),
+            (6.0, 6.7, 1),
+            (6.7, 9.0, 0),
+        ])
 
 
 if __name__ == "__main__":

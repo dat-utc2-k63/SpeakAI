@@ -212,7 +212,7 @@ def clean_whisper_hallucinations(text: str) -> str:
     lower = cleaned.lower().strip(" .,!?")
     hallucination_phrases = {
         "thank you for watching", "thanks for watching", "please subscribe",
-        "subtitles by", "like and subscribe", "see you next time", "bye bye",
+        "subtitles by", "like and subscribe", "see you next time",
         "thank you so much for watching", "watch next", "translated by",
         "the student answers", "the student answer",
     }
