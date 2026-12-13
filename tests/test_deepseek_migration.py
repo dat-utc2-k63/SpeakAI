@@ -224,7 +224,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
         from infer.transcribe import WhisperTranscriber
 
         inst = WhisperTranscriber.__new__(WhisperTranscriber)
-        inst.model_name = "large-v3"
+        inst.model_name = "large-v3-turbo"
         inst.language = "en"
         inst._explicit_auto = False
         inst.allowed_languages = ("en",)

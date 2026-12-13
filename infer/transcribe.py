@@ -36,13 +36,6 @@ LEGACY_WHISPER_ALIASES = frozenset({
     "large-v3-turbo",
     "turbo",
 })
-LARGE_V3_ALIASES = frozenset({
-    "openai/whisper-large-v3",
-    "whisper-large-v3",
-    "large-v3",
-    "large",
-})
-LOCAL_CT2_LARGE_DIR = ROOT / "pretrained_models" / "faster-whisper-large-v3"
 DEFAULT_ALLOWED_LANGUAGES = ("en",)  # Strictly English-only: no Vietnamese detection/transcription
 
 
@@ -64,11 +57,6 @@ def _resolve_whisper_model_name(model_name: Optional[str]) -> str:
         if _local_whisper_ready(LOCAL_CT2_WHISPER_DIR):
             return str(LOCAL_CT2_WHISPER_DIR)
         return WHISPER_DEFAULT_MODEL
-
-    if raw_lower in LARGE_V3_ALIASES:
-        if _local_whisper_ready(LOCAL_CT2_LARGE_DIR):
-            return str(LOCAL_CT2_LARGE_DIR)
-        return "large-v3"
 
     if raw.startswith("pretrained_models") or "\\" in raw:
         cand = Path(raw)
