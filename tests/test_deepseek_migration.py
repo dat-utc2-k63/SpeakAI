@@ -477,7 +477,9 @@ class DeepSeekMigrationTests(unittest.TestCase):
 
         sr = 16000
         t = np.linspace(0, 3.0, 3 * sr, endpoint=False, dtype=np.float32)
-        wav = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+        base = np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+        # Loud teacher outside [1.5, 2.1] must not suppress quiet student normalization inside [1.5, 2.1]
+        wav = np.where((t >= 1.5) & (t < 2.1), 0.1 * base, 0.9 * base).astype(np.float32)
         segs = [
             {"speaker": "Teacher", "start": 0.0, "end": 1.5},
             {"speaker": "Student", "start": 1.5, "end": 2.1},
@@ -498,6 +500,8 @@ class DeepSeekMigrationTests(unittest.TestCase):
             self.assertEqual(len(clips), 1)
             self.assertAlmostEqual(clips[0]["start_sec"], 1.5, places=3)
             self.assertAlmostEqual(clips[0]["end_sec"], 2.1, places=3)
+            exported_wav, _ = sf.read(clips[0]["path"], dtype="float32")
+            self.assertGreaterEqual(float(np.max(np.abs(exported_wav))), 0.85)
 
 
 if __name__ == "__main__":
