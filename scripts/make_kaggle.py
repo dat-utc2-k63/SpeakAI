@@ -409,7 +409,7 @@ run_cells.append(code_cell([
     "            if MODEL_DIR is None: MODEL_DIR = root\n",
     "        if 'infer' in dirs and 'speaker-diarize' in dirs:\n",
     "            if SOURCE_DIR is None: SOURCE_DIR = root\n",
-    "        for w_dir_name in ('faster-whisper-large-v3-turbo', 'faster-whisper-large-v3'):\n",
+    "        for w_dir_name in ('faster-whisper-large-v3-turbo',):\n",
     "            if w_dir_name in dirs:\n",
     "                w_cand = os.path.join(root, w_dir_name)\n",
     "                if WHISPER_PATH is None and os.path.isdir(w_cand) and os.path.isfile(os.path.join(w_cand, 'model.bin')) and os.path.isfile(os.path.join(w_cand, 'config.json')):\n",
