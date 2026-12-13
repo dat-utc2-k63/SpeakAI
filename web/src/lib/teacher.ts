@@ -150,6 +150,25 @@ export async function uploadAudioUrlToMedia(
   }
 }
 
+export async function uploadAudioUrlsBatchToMedia(
+  items: Array<{ url: string; suffix: string }>,
+): Promise<string[]> {
+  if (!items || items.length === 0) return [];
+  try {
+    const res = await apiFetch<{ urls?: string[] }>('/api/media/upload', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    });
+    if (Array.isArray(res.urls) && res.urls.length === items.length) {
+      return res.urls;
+    }
+    return items.map((item) => item.url);
+  } catch (err) {
+    console.error('Lỗi batch upload clips:', err);
+    return items.map((item) => item.url);
+  }
+}
+
 // Legacy alias kept for caller compatibility
 export const uploadAudioUrlToSupabase = uploadAudioUrlToMedia;
 

@@ -29,7 +29,7 @@ import {
   createAndSaveAssessment,
   deleteAssessment,
   fetchSavedAssessmentsPage,
-  uploadAudioUrlToMedia,
+  uploadAudioUrlsBatchToMedia,
   uploadConversationAudio,
 } from '@/lib/teacher';
 import {
@@ -556,48 +556,35 @@ export function TeacherAssessView({
 
     try {
       const sourceFile = pendingAudioFileRef.current || audioFile;
-      const uploadedUrl = sourceFile
-        ? await uploadConversationAudio(currentUser.id, sourceFile).catch(() => '')
-        : '';
-
       const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
-      const resolveAudio = async (rawUrl: string | null | undefined, suffix: string) => {
-        if (!rawUrl) return rawUrl || undefined;
-        if (rawUrl.startsWith('/api/media/') || rawUrl.includes('/api/media/')) return rawUrl;
-        const fullUrl = rawUrl.startsWith('/audio/') && cleanApi ? `${cleanApi}${rawUrl}` : rawUrl;
-        if (
-          fullUrl.startsWith('/gpu/audio/') ||
-          fullUrl.startsWith('/audio/') ||
-          fullUrl.startsWith('http://') ||
-          fullUrl.startsWith('https://')
-        ) {
-          return uploadAudioUrlToMedia(currentUser.id, fullUrl, suffix);
-        }
-        return fullUrl;
-      };
-
       const clonedResult: AssessmentResultJson = JSON.parse(JSON.stringify(analysisResult));
       const turns = clonedResult.dialogue?.turns || clonedResult.turns || [];
 
-      // Upload all turn audio clips concurrently (6 parallel workers instead of sequential 1-by-1)
-      const audioTurnIndices = turns
-        .map((t, idx) => (t.audio ? idx : -1))
-        .filter((idx) => idx >= 0);
-      if (audioTurnIndices.length > 0) {
-        let cursor = 0;
-        const concurrency = Math.min(6, audioTurnIndices.length);
-        await Promise.all(
-          Array.from({ length: concurrency }, async () => {
-            while (cursor < audioTurnIndices.length) {
-              const turnIdx = audioTurnIndices[cursor++];
-              const rawAudio = turns[turnIdx]?.audio;
-              if (rawAudio) {
-                turns[turnIdx].audio = await resolveAudio(rawAudio, `turn_${turnIdx}`);
-              }
-            }
-          }),
-        );
-      }
+      const clipEntries: Array<{ turnIdx: number; item: { url: string; suffix: string } }> = [];
+      turns.forEach((t, idx) => {
+        const rawUrl = t?.audio;
+        if (!rawUrl || rawUrl.includes('/api/media/')) return;
+        const normalizedUrl = rawUrl.startsWith('/audio/') && cleanApi ? `${cleanApi}${rawUrl}` : rawUrl;
+        clipEntries.push({
+          turnIdx: idx,
+          item: { url: normalizedUrl, suffix: `turn_${idx}` },
+        });
+      });
+
+      const [uploadedUrl, savedClipUrls] = await Promise.all([
+        sourceFile
+          ? uploadConversationAudio(currentUser.id, sourceFile).catch(() => '')
+          : Promise.resolve(''),
+        clipEntries.length > 0
+          ? uploadAudioUrlsBatchToMedia(clipEntries.map((c) => c.item))
+          : Promise.resolve([]),
+      ]);
+
+      clipEntries.forEach((entry, i) => {
+        if (savedClipUrls[i] && turns[entry.turnIdx]) {
+          turns[entry.turnIdx].audio = savedClipUrls[i];
+        }
+      });
 
       clonedResult.ai_eval = aiEval;
 

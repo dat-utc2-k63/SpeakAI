@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 let cachedFallback: Record<string, string> | null = null;
@@ -91,6 +92,8 @@ export function getServerEnv(customEnv?: Record<string, string | undefined>): Re
     ADMIN_PASSWORD: pick('ADMIN_PASSWORD') || 'Admin@123456',
     ADMIN_NAME: pick('ADMIN_NAME') || 'Quản trị viên Hệ thống',
     MEDIA_ROOT: pick('MEDIA_ROOT') || path.join(repoRoot, 'uploads', 'media'),
+    SPEAKAI_AUDIO_TEMP_DIR:
+      pick('SPEAKAI_AUDIO_TEMP_DIR') || path.join(os.tmpdir(), 'SpeakAI_Audio'),
     NGINX_ACCEL_MEDIA: pick('NGINX_ACCEL_MEDIA') || 'false',
     INTERNAL_SPEAKAI_API_URL:
       (pick('INTERNAL_SPEAKAI_API_URL', 'SPEAKAI_API_URL') || 'http://127.0.0.1:8000').replace(/\/+$/, ''),
