@@ -483,6 +483,61 @@ class DeepSeekMigrationTests(unittest.TestCase):
         # Same-question elaboration ('There are.' / 'There are six people...') is allowed
         self.assertEqual(out[3]["transcript"], "Six people.")
 
+    def test_viterbi_diarization_absorbs_short_flip_and_switches_on_real_turn(self):
+        import numpy as np
+
+        diarize_root = str(REPO_ROOT / "speaker-diarize")
+        if diarize_root not in sys.path:
+            sys.path.insert(0, diarize_root)
+        from speaker_diarize.pipeline import TwoSpeakerSplitter
+
+        obs = np.concatenate([
+            np.full(40, -0.35),
+            np.full(7, 0.15),
+            np.full(30, -0.35),
+            np.zeros(6),
+            np.full(30, 0.40),
+        ])
+        vad = np.concatenate([
+            np.ones(77, dtype=bool),
+            np.zeros(6, dtype=bool),
+            np.ones(30, dtype=bool),
+        ])
+        states = TwoSpeakerSplitter._viterbi_decode_states(obs, vad, p_cont=1.6, p_pause=0.6)
+        self.assertTrue(np.all(states[:77] == 1))
+        self.assertTrue(np.all(states[83:] == 0))
+
+    def test_export_diarization_clips_preserves_adjacent_non_overlapping_turns(self):
+        import tempfile
+        import numpy as np
+        import soundfile as sf
+        from data.audio_preprocess import PreprocessConfig
+        from data.silence_split import export_diarization_clips
+
+        sr = 16000
+        t = np.linspace(0, 3.0, 3 * sr, endpoint=False, dtype=np.float32)
+        wav = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+        segs = [
+            {"speaker": "Teacher", "start": 0.0, "end": 1.5},
+            {"speaker": "Student", "start": 1.5, "end": 2.1},
+            {"speaker": "Teacher", "start": 2.1, "end": 3.0},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src = td_path / "conv.wav"
+            sf.write(str(src), wav, sr)
+            clips = export_diarization_clips(
+                src,
+                segs,
+                td_path / "clips",
+                "Student",
+                PreprocessConfig(denoise=False),
+                min_duration_sec=0.6,
+            )
+            self.assertEqual(len(clips), 1)
+            self.assertAlmostEqual(clips[0]["start_sec"], 1.5, places=3)
+            self.assertAlmostEqual(clips[0]["end_sec"], 2.1, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
