@@ -24,6 +24,13 @@ PG_PASS="${POSTGRES_PASSWORD:-speakai_pg_2026}"
 PG_DB="${POSTGRES_DB:-speakai}"
 
 echo "[1/3] Áp dụng SQL schema/migrations..."
+VENV_PIP="$ROOT_DIR/.venv/bin/pip"
+if [[ -x "$VENV_PIP" ]]; then
+  if ! "$ROOT_DIR/.venv/bin/python" -c "import qdrant_client, fastembed" >/dev/null 2>&1; then
+    echo "  -> Cài qdrant-client & fastembed cho RAG..."
+    "$VENV_PIP" install "qdrant-client>=1.12.0" "fastembed>=0.4.2" --retries 3 --timeout 120 || echo "[WARN] Bỏ qua cài qdrant-client/fastembed."
+  fi
+fi
 PGPASSWORD="$PG_PASS" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" \
   -v ON_ERROR_STOP=1 -f "$ROOT_DIR/db/schema.sql" >/dev/null
 if [[ -d "$ROOT_DIR/db/migrations" ]]; then

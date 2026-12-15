@@ -1,6 +1,6 @@
 {
-  "migration_id": "002_qdrant_asr_rag_seed",
-  "description": "Initial global Qdrant RAG ASR correction pairs from the 5 baseline speaking samples (Du, Duc, Khoa, Sophia, Vinh). Excludes non-error orthographic/color/truncated pairs.",
+  "migration_id": "002_qdrant_asr_rag_seed_v2",
+  "description": "Initial global Qdrant RAG ASR correction pairs (pure acoustic/phonetic fixes only; no diacritic names or learner-grammar edits).",
   "records": [
     {
       "source": "Du #11",
@@ -10,39 +10,11 @@
       "human_after": "Because it's bigger than the other animals."
     },
     {
-      "source": "Duc #1",
-      "role": "student",
-      "teacher_prompt": "What's your name?",
-      "asr_before": "My name is Duc.",
-      "human_after": "My name is Đức."
-    },
-    {
       "source": "Duc #3",
       "role": "student",
       "teacher_prompt": "How many people are there in your family?",
       "asr_before": "Uh eighteen.",
       "human_after": "It's three."
-    },
-    {
-      "source": "Duc #5",
-      "role": "student",
-      "teacher_prompt": "Who are they?",
-      "asr_before": "It's mother father and me.",
-      "human_after": "Mother, father, and me."
-    },
-    {
-      "source": "Duc #8",
-      "role": "student",
-      "teacher_prompt": "What is your favorite drink?",
-      "asr_before": "My favorite drinks is cola.",
-      "human_after": "My favorite drink is cola."
-    },
-    {
-      "source": "Duc #11",
-      "role": "student",
-      "teacher_prompt": "What is your favorite animal?",
-      "asr_before": "My favorite animals is mantis.",
-      "human_after": "My favorite animal is mantis."
     },
     {
       "source": "Khoa #1",
@@ -92,13 +64,6 @@
       "teacher_prompt": "What is your favorite weather?",
       "asr_before": "My favorite weather is minne.",
       "human_after": "My favorite weather is windy."
-    },
-    {
-      "source": "Khoa #10, Sophia #11",
-      "role": "student",
-      "teacher_prompt": "What is your favorite animal?",
-      "asr_before": "My favorite animal is cats.",
-      "human_after": "My favorite animal is cat."
     },
     {
       "source": "Sophia #2",
@@ -155,13 +120,6 @@
       "teacher_prompt": "What is your favorite fruit?",
       "asr_before": "My favorite fruit is guacamole.",
       "human_after": "My favorite fruit is watermelon."
-    },
-    {
-      "source": "Vinh #12",
-      "role": "student",
-      "teacher_prompt": "What is your favorite animal?",
-      "asr_before": "My favorite animal is a lion.",
-      "human_after": "My favorite animal is lion."
     },
     {
       "source": "Vinh #13",

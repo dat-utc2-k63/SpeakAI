@@ -943,6 +943,16 @@ class SpeakingPipeline:
             "words_detail": words_detail,
         }
 
+    def _get_default_whisper_prompt(self, *, is_student: bool) -> Optional[str]:
+        """Generic, topic-neutral Whisper initial_prompt (env override > yaml), never speaker/word biased."""
+        env_key = "SPEAKAI_WHISPER_INITIAL_PROMPT" if is_student else "SPEAKAI_WHISPER_TEACHER_PROMPT"
+        cfg_key = "initial_prompt" if is_student else "teacher_initial_prompt"
+        raw = os.getenv(env_key)
+        if raw is None:
+            raw = (self._asr_cfg or {}).get(cfg_key)
+        raw = " ".join(str(raw or "").split())
+        return raw or None
+
     def _transcribe_speaker_segments(
         self,
         *,
@@ -997,13 +1007,14 @@ class SpeakingPipeline:
         if not is_student:
             seg_beam = int((self._asr_cfg or {}).get("teacher_beam_size", 2))
             seg_temp = (0.0,)
+        default_prompt = self._get_default_whisper_prompt(is_student=is_student)
 
         for seg in segments:
-            s_prompt = None
+            s_prompt = default_prompt
             if teacher_sentences and is_student:
                 s_prompt = _resolve_preceding_question_prompt(
                     teacher_sentences, float(seg.get("start_sec", 0.0))
-                )
+                ) or default_prompt
 
             try:
                 meta = transcribe_audio_with_meta(
@@ -1191,7 +1202,7 @@ class SpeakingPipeline:
                         stitched = torch.cat([c_wav, silence, n_wav], dim=1)
                         save_audio_file(comb_path, stitched, sr)
 
-                        merge_context = _resolve_preceding_question_prompt(teacher_sentences, float(s_time))
+                        merge_context = _resolve_preceding_question_prompt(teacher_sentences, float(s_time)) or default_prompt
 
                         meta = transcribe_audio_with_meta(comb_path, asr_config=self._asr_cfg, prompt=merge_context)
                         m_clean = meta.get("text", "").strip()
@@ -1980,6 +1991,8 @@ class SpeakingPipeline:
             practice_prompt = build_context_prompt_for_turn(reference_text.strip())
         elif task_type:
             practice_prompt = build_context_prompt_for_turn(f"Practice topic: {task_type}")
+        if not practice_prompt:
+            practice_prompt = self._get_default_whisper_prompt(is_student=True)
 
         # ── Step 1: ASR Transcription Only (Single-Pass, no premature WavLM/L2-MDD) ──
         t_asr_start = time.perf_counter()

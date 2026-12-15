@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import threading
@@ -155,7 +156,11 @@ class AsrCorrectionRagStore:
             try:
                 from fastembed import TextEmbedding
 
-                self._embedder = TextEmbedding(model_name=self.embed_model)
+                n_threads = max(1, min(4, int(os.getenv("SPEAKAI_CPU_THREADS", "4") or 4)))
+                try:
+                    self._embedder = TextEmbedding(model_name=self.embed_model, threads=n_threads)
+                except TypeError:
+                    self._embedder = TextEmbedding(model_name=self.embed_model)
                 self._disabled_reason = None
                 return self._embedder
             except ImportError as exc:
@@ -386,31 +391,58 @@ class AsrCorrectionRagStore:
                 return []
 
         best_by_pair: Dict[tuple[str, str], Dict[str, Any]] = {}
-        for vec in vectors:
+        n_limit = max(1, int(top_k_per_turn))
+        all_hits: Optional[List[Any]] = None
+        if hasattr(client, "query_batch_points"):
             try:
-                if hasattr(client, "query_points"):
-                    resp = client.query_points(
-                        collection_name=self.collection,
-                        query=vec,
-                        limit=max(1, int(top_k_per_turn)),
-                        score_threshold=float(min_score),
-                        with_payload=True,
-                    )
-                    hits = getattr(resp, "points", resp) or []
-                elif hasattr(client, "search"):
-                    hits = client.search(
-                        collection_name=self.collection,
-                        query_vector=vec,
-                        limit=max(1, int(top_k_per_turn)),
-                        score_threshold=float(min_score),
-                        with_payload=True,
-                    ) or []
-                else:
-                    return []
-            except Exception as exc:
-                logger.warning(f"[RAG] Qdrant query notice: {exc}")
-                return []
+                from qdrant_client.models import QueryRequest
 
+                batch_resp = client.query_batch_points(
+                    collection_name=self.collection,
+                    requests=[
+                        QueryRequest(
+                            query=vec,
+                            limit=n_limit,
+                            score_threshold=float(min_score),
+                            with_payload=True,
+                        )
+                        for vec in vectors
+                    ],
+                )
+                if isinstance(batch_resp, (list, tuple)) and len(batch_resp) == len(vectors):
+                    all_hits = [getattr(r, "points", r) or [] for r in batch_resp]
+            except Exception as exc:
+                logger.debug(f"[RAG] query_batch_points fallback: {exc}")
+                all_hits = None
+
+        if all_hits is None:
+            all_hits = []
+            for vec in vectors:
+                try:
+                    if hasattr(client, "query_points"):
+                        resp = client.query_points(
+                            collection_name=self.collection,
+                            query=vec,
+                            limit=n_limit,
+                            score_threshold=float(min_score),
+                            with_payload=True,
+                        )
+                        all_hits.append(getattr(resp, "points", resp) or [])
+                    elif hasattr(client, "search"):
+                        all_hits.append(client.search(
+                            collection_name=self.collection,
+                            query_vector=vec,
+                            limit=n_limit,
+                            score_threshold=float(min_score),
+                            with_payload=True,
+                        ) or [])
+                    else:
+                        return []
+                except Exception as exc:
+                    logger.warning(f"[RAG] Qdrant query notice: {exc}")
+                    return []
+
+        for hits in all_hits:
             for hit in hits:
                 score = float(getattr(hit, "score", 0.0) if not isinstance(hit, dict) else hit.get("score", 0.0))
                 if score < float(min_score):
@@ -440,6 +472,18 @@ class AsrCorrectionRagStore:
 
         ranked = sorted(best_by_pair.values(), key=lambda x: x["score"], reverse=True)
         return ranked[: int(max_hints)]
+
+    def warm_up(self) -> bool:
+        """Pre-load embedder + client so first real request has no cold-start cost (non-fatal)."""
+        if not self.enabled:
+            return False
+        try:
+            if self._ensure_client() is None:
+                return False
+            emb = self._embed_texts(["warm up"])
+            return bool(emb)
+        except Exception:
+            return False
 
     def health_status(self) -> Dict[str, Any]:
         """Lightweight non-blocking HTTP health status for `/health` endpoint."""

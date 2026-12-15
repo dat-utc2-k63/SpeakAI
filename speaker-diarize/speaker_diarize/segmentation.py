@@ -47,6 +47,36 @@ class RmsVad:
         speech_frames = np.sum(rms > self.threshold_lin)
         return (speech_frames / n_frames) >= min_ratio
 
+    def get_timestamps(
+        self,
+        audio: np.ndarray,
+        sample_rate: int = SAMPLE_RATE,
+        frame_sec: float = 0.05,
+    ) -> list[dict[str, int]]:
+        """Return contiguous speech islands as [{'start': sample, 'end': sample}, ...] from frame RMS."""
+        total = int(len(audio))
+        if total == 0:
+            return []
+        frame_len = max(1, int(sample_rate * frame_sec))
+        if total < frame_len:
+            rms = float(np.sqrt(np.mean(np.square(audio)) + 1e-12))
+            return [{"start": 0, "end": total}] if rms > self.threshold_lin else []
+        n_frames = total // frame_len
+        frames = audio[: n_frames * frame_len].reshape(n_frames, frame_len)
+        rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+        mask = rms > self.threshold_lin
+        out: list[dict[str, int]] = []
+        start_f: int | None = None
+        for i, active in enumerate(mask):
+            if active and start_f is None:
+                start_f = i
+            elif not active and start_f is not None:
+                out.append({"start": start_f * frame_len, "end": i * frame_len})
+                start_f = None
+        if start_f is not None:
+            out.append({"start": start_f * frame_len, "end": n_frames * frame_len})
+        return out
+
 
 class SlidingWindowBuffer:
     """Accumulate speech chunks and emit fixed sliding windows."""

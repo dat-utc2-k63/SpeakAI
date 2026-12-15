@@ -125,10 +125,25 @@ def _initialize_local_runtime():
         if _runtime_pipeline is None:
             from infer.pipeline import SpeakingPipeline
 
+            _n_thr = os.getenv("SPEAKAI_CPU_THREADS", "").strip()
+            if _n_thr.isdigit() and int(_n_thr) > 0:
+                try:
+                    import torch as _torch
+
+                    _torch.set_num_threads(int(_n_thr))
+                except Exception:
+                    pass
+
             print("🚀 [Startup] Đang khởi tạo SpeakAI Local Pipeline...", flush=True)
             _runtime_pipeline = SpeakingPipeline()
             _runtime_embedder = _runtime_pipeline.diarizer.embedder
             print("✅ [Startup] SpeakAI Local Pipeline & ERes2NetEmbedder sẵn sàng!", flush=True)
+            try:
+                from infer.rag_store import get_rag_store
+
+                threading.Thread(target=get_rag_store().warm_up, daemon=True).start()
+            except Exception:
+                pass
     return _runtime_pipeline
 
 
@@ -1374,8 +1389,29 @@ def health_check():
     except Exception as rag_err:
         qdrant_info = {"enabled": False, "connected": False, "reason": str(rag_err)}
 
+    devices: dict = {"cpu_threads": os.getenv("SPEAKAI_CPU_THREADS") or None}
+    try:
+        import ctranslate2
+
+        devices["ct2_cuda_devices"] = int(ctranslate2.get_cuda_device_count())
+    except Exception:
+        devices["ct2_cuda_devices"] = None
+    if _runtime_pipeline is not None:
+        tr = getattr(_runtime_pipeline, "_transcriber", None)
+        if tr is not None:
+            devices["asr"] = {
+                "device": str(getattr(tr, "device", "")),
+                "compute_type": getattr(tr, "compute_type", None),
+                "cuda_failed": bool(getattr(tr, "_cuda_failed", False)),
+            }
+        devices["diarizer"] = str(getattr(getattr(_runtime_pipeline.diarizer, "embedder", None), "device", ""))
+        devices["pronunciation"] = str(getattr(_runtime_pipeline.pronunciation, "device", ""))
+        l2 = getattr(_runtime_pipeline, "l2_mdd", None)
+        devices["l2_mdd"] = str(getattr(l2, "device", "")) if l2 is not None else None
+
     return JSONResponse({
         "status": "healthy",
+        "devices": devices,
         "models_ready": _runtime_pipeline is not None,
         "low_vram": getattr(_runtime_pipeline, "_low_vram", False) if _runtime_pipeline is not None else False,
         "uptime_sec": round(uptime_sec, 1),

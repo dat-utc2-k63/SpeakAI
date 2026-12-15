@@ -31,10 +31,10 @@ def main() -> int:
     args = parser.parse_args()
 
     from env_config import load_project_env
-    from infer.rag_store import DEFAULT_RAG_SEED_PATH, get_rag_store
+    from infer.rag_store import DEFAULT_RAG_SEED_PATH, AsrCorrectionRagStore
 
     load_project_env()
-    store = get_rag_store()
+    store = AsrCorrectionRagStore(timeout_sec=15.0)
     seed_path = args.seed_file or DEFAULT_RAG_SEED_PATH
     if not store.enabled:
         print("[Qdrant Seed] ASR_RAG_ENABLED=false -> skipped.")

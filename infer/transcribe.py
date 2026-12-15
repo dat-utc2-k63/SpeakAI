@@ -186,6 +186,16 @@ def _preload_linux_cuda_libs(force: bool = False) -> List[str]:
                 pass
 
     _LINUX_CUDA_LIBS_PRELOADED = True
+    for d in candidate_dirs:
+        for pat in ("libcudnn*.so.9*", "libcublas*.so.12*"):
+            for m in sorted(glob.glob(str(d / pat))):
+                if m in loaded:
+                    continue
+                try:
+                    ctypes.CDLL(m, mode=rtld_global)
+                    loaded.append(m)
+                except OSError:
+                    pass
     return loaded
 
 
@@ -329,7 +339,9 @@ class WhisperTranscriber:
         self.repetition_penalty = float(asr_cfg.get("repetition_penalty", 1.05))
         self.compression_ratio_threshold = float(asr_cfg.get("compression_ratio_threshold", 2.2))
         self.no_repeat_ngram_size = int(asr_cfg.get("no_repeat_ngram_size", 3))
-        self._cpu_threads = int(cpu_threads or asr_cfg.get("cpu_threads", 0))
+        self._cpu_threads = int(
+            cpu_threads or asr_cfg.get("cpu_threads") or os.getenv("SPEAKAI_CPU_THREADS") or 4
+        )
 
         req_compute = compute_type or asr_cfg.get("compute_type") or torch_dtype or asr_cfg.get("torch_dtype") or "auto"
         self.compute_type = _resolve_compute_type(req_compute, self.device, model_name=self.model_name)
@@ -355,7 +367,29 @@ class WhisperTranscriber:
                 local_files_only=is_local,
             )
         except Exception as exc:
-            if fw_device == "cuda" and _is_cuda_cudnn_error(exc):
+            model_ready = False
+            if fw_device == "cuda" and _is_cuda_cudnn_error(exc) and self.compute_type != "int8_float16":
+                try:
+                    self.model = WhisperModel(
+                        self.model_name,
+                        device="cuda",
+                        device_index=fw_index,
+                        compute_type="int8_float16",
+                        cpu_threads=self._cpu_threads,
+                        local_files_only=is_local,
+                    )
+                    self.compute_type = "int8_float16"
+                    self._cuda_compute_type = "int8_float16"
+                    model_ready = True
+                    print(
+                        f"[ASR][WARN] CUDA float16 init failed ({type(exc).__name__}: {exc}); using CUDA int8_float16.",
+                        flush=True,
+                    )
+                except Exception as exc2:
+                    exc = exc2
+            if model_ready:
+                pass
+            elif fw_device == "cuda" and _is_cuda_cudnn_error(exc):
                 print(
                     f"[ASR][WARN] CUDA WhisperModel init failed ({type(exc).__name__}: {exc}); falling back to CPU (int8)",
                     flush=True,
@@ -753,6 +787,10 @@ class WhisperTranscriber:
                 (not cleaned_preview)
                 or has_phrase_echo
                 or ("student answer" in raw_text.lower())
+                or (
+                    len(raw_tokens) >= 3
+                    and " ".join(raw_tokens) in " ".join(prompt_tokens_list)
+                )
             )
             max_plausible_words = max(10, int(math.ceil(orig_duration_sec * 6.5)))
             too_many_words = len(raw_tokens) > max_plausible_words

@@ -35,6 +35,8 @@ asr:
   allowed_languages: [en]
   beam_size: 5
   teacher_beam_size: 2
+  initial_prompt: "Hello, nice to meet you. Yes, I think so. Because it is very interesting and fun."
+  teacher_initial_prompt: "Hello! Nice to meet you. Could you tell me a little about yourself? That sounds great! Why do you like it?"
   patience: 1.0
   temperature: [0.0, 0.2]
   repetition_penalty: 1.05

@@ -347,6 +347,11 @@ try:
 except Exception as e:
     dfn_status = f"disabled ({e})"
 print(f"  -> [OK] torch={torch.__version__} (cuda={torch.cuda.is_available()}) | spaCy=en_core_web_sm | DeepFilterNet={dfn_status}")
+try:
+    import ctranslate2
+    print(f"  -> [OK] ctranslate2={ctranslate2.__version__} cuda_devices={ctranslate2.get_cuda_device_count()}")
+except Exception as e:
+    print(f"  -> [WARN] ctranslate2 CUDA check: {e}")
 PY
 
 # ── 5. Build Next.js Standalone Web Frontend ──────────────────────────────────

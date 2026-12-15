@@ -69,6 +69,23 @@ def _get_df_model():
         return _DF_MODEL_CACHE
 
 
+_DF_RESAMPLERS = {}
+
+
+def _get_resampler(src_sr, dst_sr):
+    import torchaudio.transforms as T
+
+    key = (int(src_sr), int(dst_sr))
+    rs = _DF_RESAMPLERS.get(key)
+    if rs is None:
+        with _DF_LOCK:
+            rs = _DF_RESAMPLERS.get(key)
+            if rs is None:
+                rs = T.Resample(key[0], key[1])
+                _DF_RESAMPLERS[key] = rs
+    return rs
+
+
 def denoise_with_deepfilternet(audio, sr):
     _ensure_torchaudio_compat()
     try:
@@ -78,12 +95,12 @@ def denoise_with_deepfilternet(audio, sr):
 
         wav = torch.from_numpy(audio.astype(np.float32)).unsqueeze(0)  # (1, samples)
         if sr != df_state.sr():
-            wav = T.Resample(sr, df_state.sr())(wav)
+            wav = _get_resampler(sr, df_state.sr())(wav)
 
         enhanced = enhance(model, df_state, wav, atten_lim_db=ATTEN_LIM_DB)
 
         if sr != df_state.sr():
-            enhanced = T.Resample(df_state.sr(), sr)(enhanced)
+            enhanced = _get_resampler(df_state.sr(), sr)(enhanced)
 
         enhanced_arr = enhanced.detach().cpu().numpy().astype(np.float32)
         while enhanced_arr.ndim > 2:

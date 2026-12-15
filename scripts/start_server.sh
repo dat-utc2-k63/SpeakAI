@@ -32,6 +32,31 @@ QDRANT_CFG_FILE="${QDRANT_CONFIG_PATH:-/etc/speakai/qdrant.yaml}"
 mkdir -p "$LOG_DIR" "$RUN_DIR" "$MEDIA_DIR" "$AUDIO_TEMP"
 chmod 755 "$MEDIA_DIR" "$AUDIO_TEMP" 2>/dev/null || true
 
+# ── CPU thread budget (cgroup-aware) to avoid 64-thread oversubscription on VPS ──
+detect_cpu_budget() {
+  local n quota period
+  n="$(nproc 2>/dev/null || echo 4)"
+  (( n > 4 )) && n=4
+  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+    read -r quota period < /sys/fs/cgroup/cpu.max || true
+    if [[ "${quota:-}" =~ ^[0-9]+$ && "${period:-}" =~ ^[0-9]+$ && "$period" -gt 0 ]]; then
+      n=$(( (quota + period - 1) / period ))
+    fi
+  elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
+    quota="$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || echo -1)"
+    period="$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || echo 0)"
+    if [[ "$quota" =~ ^[0-9]+$ && "$period" =~ ^[0-9]+$ && "$period" -gt 0 ]]; then
+      n=$(( (quota + period - 1) / period ))
+    fi
+  fi
+  (( n < 2 )) && n=2
+  (( n > 8 )) && n=8
+  echo "$n"
+}
+CPU_THREADS_VAL="${SPEAKAI_CPU_THREADS:-$(detect_cpu_budget)}"
+export SPEAKAI_CPU_THREADS="$CPU_THREADS_VAL" OMP_NUM_THREADS="$CPU_THREADS_VAL" OPENBLAS_NUM_THREADS="$CPU_THREADS_VAL" MKL_NUM_THREADS="$CPU_THREADS_VAL" NUMEXPR_NUM_THREADS="$CPU_THREADS_VAL" ORT_NUM_THREADS="$CPU_THREADS_VAL"
+echo "  -> CPU threads budget: ${CPU_THREADS_VAL}"
+
 if [[ ! -x "$VENV_PY" ]]; then
   echo "[ERROR] Không tìm thấy Python .venv tại $VENV_PY. Chạy 'bash scripts/setup_ubuntu.sh' trước." >&2
   exit 1
@@ -150,10 +175,16 @@ for root in list(site.getsitepackages()) + [site.getusersitepackages()]:
     if not root: continue
     for sub in ("cudnn", "cublas", "cuda_runtime"):
         add_dir(os.path.join(root, "nvidia", sub, "lib"))
+import glob
+for root in list(site.getsitepackages()) + [site.getusersitepackages()]:
+    if not root: continue
+    for p in glob.glob(os.path.join(root, "nvidia", "*", "lib")):
+        add_dir(p)
+    add_dir(os.path.join(root, "ctranslate2.libs"))
 print(":".join(dirs))
 PY
 )"
-for sys_cuda_dir in /usr/local/cuda/lib64 /usr/local/cuda-12.4/lib64; do
+for sys_cuda_dir in /usr/local/cuda/lib64 /usr/local/cuda-12.4/lib64 /usr/lib/x86_64-linux-gnu; do
   [[ -d "$sys_cuda_dir" ]] && CUDA_LIB_DIRS="${CUDA_LIB_DIRS:+${CUDA_LIB_DIRS}:}${sys_cuda_dir}"
 done
 

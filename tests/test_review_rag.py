@@ -463,6 +463,34 @@ class ReviewRagTests(unittest.TestCase):
         ok_one = analyze_gra_nlp("I have one cat.")
         self.assertFalse(ok_one["has_grammar_cap_65"])
 
+    def test_rms_vad_timestamps_and_classroom_analyzer_end_to_end(self):
+        import numpy as np
+
+        diarize_root = str(REPO_ROOT / "speaker-diarize")
+        if diarize_root not in sys.path:
+            sys.path.insert(0, diarize_root)
+        from speaker_diarize.segmentation import RmsVad
+
+        sr = 16000
+        t = np.linspace(0, 2.0, 2 * sr, endpoint=False, dtype=np.float32)
+        tone = (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        wav = np.concatenate([np.zeros(sr, np.float32), tone, np.zeros(sr, np.float32)])
+        ts = RmsVad(threshold_db=-42.0).get_timestamps(wav, sample_rate=sr)
+        self.assertEqual(len(ts), 1)
+        self.assertAlmostEqual(ts[0]["start"] / sr, 1.0, delta=0.1)
+        self.assertAlmostEqual(ts[0]["end"] / sr, 3.0, delta=0.1)
+        self.assertEqual(RmsVad().get_timestamps(np.zeros(0, np.float32)), [])
+
+    def test_whisper_default_prompt_config_and_seed_clean(self):
+        import yaml
+
+        cfg = yaml.safe_load((REPO_ROOT / "configs" / "pronunciation.yaml").read_text(encoding="utf-8"))
+        self.assertTrue(cfg["asr"]["initial_prompt"].strip())
+        self.assertTrue(cfg["asr"]["teacher_initial_prompt"].strip())
+        sql = (REPO_ROOT / "db" / "migrations" / "002_schema_and_settings_sync.sql").read_text(encoding="utf-8")
+        self.assertIn("classroom_analyses", sql)
+        self.assertIn("revidapi", sql)
+
     def test_qdrant_initial_seed_migration_file_and_idempotent_seed(self):
         import json
         from infer.rag_store import AsrCorrectionRagStore, DEFAULT_RAG_SEED_PATH, is_meaningful_edit
@@ -470,7 +498,8 @@ class ReviewRagTests(unittest.TestCase):
         self.assertTrue(DEFAULT_RAG_SEED_PATH.is_file())
         data = json.loads(DEFAULT_RAG_SEED_PATH.read_text(encoding="utf-8"))
         records = data.get("records") or []
-        self.assertGreaterEqual(len(records), 20)
+        self.assertGreaterEqual(len(records), 18)
+        self.assertTrue(all(r["asr_before"].isascii() and r["human_after"].isascii() for r in records))
         for rec in records:
             self.assertTrue(is_meaningful_edit(rec["asr_before"], rec["human_after"]), msg=f"Bad seed rec: {rec}")
 

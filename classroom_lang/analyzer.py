@@ -532,7 +532,15 @@ class ClassroomLanguageAnalyzer:
 
         if hasattr(transcriber, "detect_language_batch"):
             is_cuda = str(getattr(transcriber, "device", self.device)).startswith("cuda") or torch.cuda.is_available()
-            batch_size = self.config.lang_id_batch_size_cuda if is_cuda else 4
+            batch_size = 4
+            if is_cuda:
+                batch_size = self.config.lang_id_batch_size_cuda
+                try:
+                    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+                    if vram_gb < 8.0:
+                        batch_size = min(batch_size, 16)
+                except Exception:
+                    batch_size = min(batch_size, 16)
             lid_results = transcriber.detect_language_batch(
                 [it["audio"] for it in chunk_items],
                 batch_size=batch_size,
