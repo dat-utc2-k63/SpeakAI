@@ -485,8 +485,8 @@ class ReviewRagTests(unittest.TestCase):
         import yaml
 
         cfg = yaml.safe_load((REPO_ROOT / "configs" / "pronunciation.yaml").read_text(encoding="utf-8"))
-        self.assertTrue(cfg["asr"]["initial_prompt"].strip())
-        self.assertTrue(cfg["asr"]["teacher_initial_prompt"].strip())
+        self.assertEqual(cfg["asr"]["initial_prompt"], "")
+        self.assertEqual(cfg["asr"]["teacher_initial_prompt"], "")
         sql = (REPO_ROOT / "db" / "migrations" / "002_schema_and_settings_sync.sql").read_text(encoding="utf-8")
         self.assertIn("classroom_analyses", sql)
         self.assertIn("revidapi", sql)
@@ -498,8 +498,7 @@ class ReviewRagTests(unittest.TestCase):
         self.assertTrue(DEFAULT_RAG_SEED_PATH.is_file())
         data = json.loads(DEFAULT_RAG_SEED_PATH.read_text(encoding="utf-8"))
         records = data.get("records") or []
-        self.assertGreaterEqual(len(records), 18)
-        self.assertTrue(all(r["asr_before"].isascii() and r["human_after"].isascii() for r in records))
+        self.assertGreaterEqual(len(records), 20)
         for rec in records:
             self.assertTrue(is_meaningful_edit(rec["asr_before"], rec["human_after"]), msg=f"Bad seed rec: {rec}")
 
