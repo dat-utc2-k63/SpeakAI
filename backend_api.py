@@ -546,7 +546,7 @@ def _resolve_classroom_analyzer():
     if transcriber is None or not isinstance(transcriber, transcribe_mod.WhisperTranscriber):
         base_asr = dict(getattr(pipe, "_asr_cfg", None) or {})
         base_asr["engine"] = "faster-whisper"
-        base_asr["model_name"] = base_asr.get("model_name") or "large-v3"
+        base_asr["model_name"] = base_asr.get("model_name") or "transformer_models/whisper-large-v3-turbo-vi-ct2"
         base_asr["language"] = "auto"
         base_asr["allowed_languages"] = ["en", "vi"]
         transcriber = transcribe_mod.WhisperTranscriber(
