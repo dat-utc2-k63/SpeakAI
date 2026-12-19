@@ -230,6 +230,99 @@ export function ComprehensiveAiFeedback({ aiEval, otf, scores }: ComprehensiveAi
   );
 }
 
+export function WordPronunciationHighlight({
+  resultJson,
+  fallbackTranscript = '',
+}: {
+  resultJson?: { dialogue?: { turns?: DialogueTurn[] }; turns?: DialogueTurn[] } | null;
+  fallbackTranscript?: string;
+}) {
+  const turns = (resultJson?.dialogue?.turns || resultJson?.turns || []).filter(
+    (t) => t && t.role !== 'teacher',
+  );
+  const words: WordDetailItem[] = [];
+  const badPhonemes: NonNullable<NonNullable<DialogueTurn['errors']>['phonemes']> = [];
+  for (const t of turns) {
+    if (Array.isArray(t.words_detail) && t.words_detail.length > 0) {
+      words.push(...t.words_detail);
+    }
+    const phs = t.errors?.phonemes || [];
+    for (const p of phs) {
+      if (p.is_suspicious || (p.error_probability !== undefined && p.error_probability >= 0.6)) {
+        badPhonemes.push(p);
+      }
+    }
+  }
+
+  if (words.length === 0 && !fallbackTranscript.trim()) return null;
+
+  const wordsStatusMap = new Map<string, 'warning' | 'bad'>();
+  const tips: Array<{ key: string; contrast: string; word?: string; tip?: string }> = [];
+  const seen = new Set<string>();
+  for (const p of badPhonemes) {
+    const targetIpa = p.target_ipa || (p.phoneme ? `/${p.phoneme}/` : '');
+    const actualIpa = p.actual_ipa || '';
+    const contrast = actualIpa && actualIpa !== targetIpa ? `${targetIpa} → ${actualIpa}` : targetIpa;
+    const dedup = `${contrast}_${p.word || ''}`;
+    if (seen.has(dedup)) continue;
+    seen.add(dedup);
+    if (p.word) {
+      const wKey = p.word.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const sev: 'warning' | 'bad' = p.severity === 'critical' || p.severity === 'bad' ? 'bad' : 'warning';
+      if (!wordsStatusMap.has(wKey) || sev === 'bad') wordsStatusMap.set(wKey, sev);
+    }
+    tips.push({ key: dedup, contrast, word: p.word, tip: p.articulatory_tip || p.tip || p.rule_name_vi || '' });
+  }
+
+  const displayWords: WordDetailItem[] =
+    words.length > 0
+      ? words
+      : fallbackTranscript
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((w) => ({ word: w, status: 'good' }));
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-1.5 text-sm leading-relaxed">
+        {displayWords.map((wd, idx) => {
+          const wKey = (wd.word || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const st = wordsStatusMap.get(wKey) || wd.status || 'good';
+          const cls =
+            st === 'bad'
+              ? 'bg-rose-100 text-rose-800 border-rose-300 font-semibold'
+              : st === 'warning'
+                ? 'bg-amber-100 text-amber-800 border-amber-300 font-medium'
+                : 'text-slate-800 border-transparent';
+          return (
+            <span
+              key={idx}
+              title={wd.word_ipa || undefined}
+              className={`inline-block rounded border px-1 py-0.5 ${cls}`}
+            >
+              {wd.word}
+            </span>
+          );
+        })}
+      </div>
+      {tips.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 pt-0.5">
+          {tips.slice(0, 6).map((t) => (
+            <span
+              key={t.key}
+              title={t.tip || undefined}
+              className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-800"
+            >
+              {t.word ? <strong className="font-semibold">{t.word}:</strong> : null}
+              <span className="font-mono">{t.contrast}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function DialogueTimeline({ turns }: { turns: DialogueTurn[] }) {
   if (!turns || turns.length === 0) {
     return (

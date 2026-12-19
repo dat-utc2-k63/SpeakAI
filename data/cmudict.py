@@ -44,6 +44,16 @@ ORDINALS = {
     80: "eightieth", 90: "ninetieth"
 }
 
+LETTER_NAMES: Dict[str, List[str]] = {
+    "a": ["EY1"], "b": ["B", "IY1"], "c": ["S", "IY1"], "d": ["D", "IY1"],
+    "e": ["IY1"], "f": ["EH1", "F"], "g": ["JH", "IY1"], "h": ["EY1", "CH"],
+    "i": ["AY1"], "j": ["JH", "EY1"], "k": ["K", "EY1"], "l": ["EH1", "L"],
+    "m": ["EH1", "M"], "n": ["EH1", "N"], "o": ["OW1"], "p": ["P", "IY1"],
+    "q": ["K", "Y", "UW1"], "r": ["AA1", "R"], "s": ["EH1", "S"], "t": ["T", "IY1"],
+    "u": ["Y", "UW1"], "v": ["V", "IY1"], "w": ["D", "AH1", "B", "AH0", "L", "Y", "UW0"],
+    "x": ["EH1", "K", "S"], "y": ["W", "AY1"], "z": ["Z", "IY1"],
+}
+
 CUSTOM_WORDS: Dict[str, List[str]] = {
     "anime": ["AE1", "N", "AH0", "M", "EY2"],
     "wifi": ["W", "AY1", "F", "AY2"],
@@ -136,11 +146,15 @@ def expand_numbers_in_text(text: str) -> str:
 
 
 def normalize_text_for_phonemes(text: str) -> str:
-    """Normalize text: convert digits/times/ordinals to words and normalize punctuation."""
+    """Normalize text: convert digits/times/ordinals, collapse spaced spelling, and clean hesitations."""
     if not text:
         return ""
     text = re.sub(r"[’‘`´]", "'", text)
     text = re.sub(r"\[.*?\]|\(.*?\)", " ", text)
+    # Normalize ellipses and long dashes (hesitations / pauses in natural speech)
+    text = re.sub(r"\.{2,}|…|[—–]", " ", text)
+    # Collapse spaced spelling hyphens: "S - O - P - H - I - A" -> "S-O-P-H-I-A"
+    text = re.sub(r"\b([A-Za-z])\s*-\s*(?=[A-Za-z]\b)", r"\1-", text)
 
     # Time (7:30 -> seven thirty) before general number expansion
     def _repl_time(m: re.Match[str]) -> str:
@@ -161,7 +175,9 @@ def normalize_text_for_phonemes(text: str) -> str:
         flags=re.I,
     )
     text = expand_numbers_in_text(text)
-    return text.replace("-", " ")
+    # Remove trailing hyphen on partial stutter fragments (e.g. "tur-", "li-")
+    text = re.sub(r"\b([A-Za-z]+)-+(?=\s|$|[.,!?])", r"\1", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def fallback_g2p(word: str) -> List[str]:
@@ -311,28 +327,41 @@ class CMUDict:
             return pron
         return fallback_g2p(clean)
 
+    _SPELLED_RE = re.compile(r"^[A-Za-z](?:-[A-Za-z])+$")
+
+    def _expand_token_groups(self, norm_text: str) -> List[dict]:
+        """Expand normalized tokens into word->phoneme groups, handling spelled-out letters (S-O-P-H-I-A)."""
+        groups: List[dict] = []
+        for raw_word in norm_text.split():
+            stripped = raw_word.strip(".,!?;:\"'()[]")
+            if not stripped:
+                continue
+            if self._SPELLED_RE.match(stripped):
+                for ch in stripped.split("-"):
+                    c_low = ch.lower()
+                    phones = list(LETTER_NAMES.get(c_low) or self.lookup_or_fallback(c_low))
+                    groups.append({"word": c_low, "phones": phones})
+                continue
+            for sub in stripped.split("-"):
+                clean = _ascii_fold_for_g2p(sub)
+                if not clean:
+                    continue
+                phones = self.lookup_or_fallback(clean)
+                groups.append({"word": clean, "phones": phones})
+        return groups
+
     def text_to_phonemes(self, text: str) -> List[str]:
-        """Convert transcript to flat phoneme list, normalizing numbers and contractions."""
+        """Convert transcript to flat phoneme list, normalizing numbers, contractions, and spelling."""
         norm_text = normalize_text_for_phonemes(text)
         phones: List[str] = []
-        for word in norm_text.split():
-            clean = _ascii_fold_for_g2p(word)
-            if not clean:
-                continue
-            phones.extend(self.lookup_or_fallback(clean))
+        for g in self._expand_token_groups(norm_text):
+            phones.extend(g["phones"])
         return phones
 
     def words_to_phoneme_groups(self, text: str) -> List[dict]:
         """
         Return per-word phoneme groups for graph edge construction.
-        Guarantees that every recognized word has phonemes (never dropped).
+        Guarantees that every recognized word (and spelled-out letter) has phonemes.
         """
         norm_text = normalize_text_for_phonemes(text)
-        groups = []
-        for raw_word in norm_text.split():
-            clean = _ascii_fold_for_g2p(raw_word)
-            if not clean:
-                continue
-            phones = self.lookup_or_fallback(clean)
-            groups.append({"word": clean, "phones": phones})
-        return groups
+        return self._expand_token_groups(norm_text)

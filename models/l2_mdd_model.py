@@ -240,22 +240,20 @@ class L2MDDModel(nn.Module):
         words: List[str],
         word_phone_ranges: List[Tuple[int, int]],
         word_ipas: Optional[List[str]] = None,
-        sensitivity_threshold: float = 0.35,
+        sensitivity_threshold: float = 0.60,
+        temperature: float = 1.2389,
     ) -> Dict[str, Any]:
         """
-        Scan all phonemes in the utterance and detect suspicious pronunciations.
-        
-        Returns:
-            suspicious_phonemes: List of diagnosed suspicious phonemes with Target -> Actual
-            all_phoneme_diagnoses: Full list of all phonemes with MDD probabilities
-            summary: Brief phonetic overview
+        Scan all phonemes in the utterance and detect suspicious pronunciations
+        using temperature-calibrated probabilities (default T=1.2389, tau=0.60, FAR <= 7%).
         """
         self.eval()
         mdd_logits, ctc_logits, spans = self.forward_utterance(
             waveform, wav_length, phoneme_tokens, word_phone_ranges
         )
 
-        probs = F.softmax(mdd_logits.float(), dim=-1)
+        temp = max(0.1, float(temperature))
+        probs = F.softmax(mdd_logits.float() / temp, dim=-1)
         preds = mdd_logits.argmax(-1).cpu().tolist()
         vocab = self.ctc_aligner.phoneme_vocab
 
@@ -286,19 +284,18 @@ class L2MDDModel(nn.Module):
             sp = spans[i] if i < len(spans) else None
             w_ctx = phone_to_word.get(i, {})
 
-            # ── Acoustic CTC & L2-MDD Sensitive Diagnosis ──
-            # Whisper normalizes transcript to standard English, masking speech errors.
-            # We directly evaluate acoustic CTC logits over the phoneme span [sf, ef]
-            # to verify what the speaker actually pronounced vs the reference target.
+            # ── Authoritative Calibrated L2-MDD Detection (T=1.2389, tau=0.60 -> FAR <= 7%) ──
             target_base = target_phone.rstrip("012")
             target_feat = get_features(target_phone)
             target_is_vowel = target_feat.is_vowel if target_feat else False
             typs = TYPICAL_SUBSTITUTIONS.get(target_base, [])
+            thresh = float(sensitivity_threshold)
 
             actual_phone = target_phone
             is_suspicious = False
-            best_cand = None
-            cand_margin = 0.0
+            span_ctc = None
+            blank_logit = -100.0
+            target_logit = -100.0
 
             if sp and sp.end_frame >= sp.start_frame:
                 sf = max(0, sp.start_frame)
@@ -307,80 +304,61 @@ class L2MDDModel(nn.Module):
                     span_ctc = ctc_logits[sf : ef + 1].max(0).values.clone()
                     blank_logit = span_ctc[0].item() if len(span_ctc) > 0 else -100.0
                     span_ctc[:3] = -1e9  # mask <pad>, <unk>, |
-
                     target_id = int(self.ctc_aligner.phonemes_to_ids([target_phone])[0].item())
                     target_logit = span_ctc[target_id].item() if (0 <= target_id < len(span_ctc)) else -100.0
 
-                    # 1. Acoustic Deletion Check: Dropped coda consonant in word-final position
-                    if w_ctx.get("is_last", False) and not target_is_vowel:
-                        if target_logit < -10.5 and blank_logit > target_logit + 4.0 and (p_del >= 0.10 or ef - sf <= 1):
-                            actual_phone = "[DELETION]"
-                            pred_class_name = "deletion"
-                            is_suspicious = True
-                            err_prob = max(err_prob, 0.75)
+            # 1. Clear word-final coda deletion (requires calibrated p_del >= 0.45 + strong acoustic blank margin)
+            if (
+                span_ctc is not None
+                and w_ctx.get("is_last", False)
+                and not target_is_vowel
+                and target_logit < -10.5
+                and blank_logit > target_logit + 4.0
+                and p_del >= max(0.45, thresh * 0.75)
+            ):
+                actual_phone = "[DELETION]"
+                pred_class_name = "deletion"
+                is_suspicious = True
 
-                    # 2. Acoustic Substitution Check: Compare top candidates against target
-                    if not is_suspicious:
+            # 2. Authoritative calibrated classifier gate: ONLY flag when err_prob >= sensitivity_threshold
+            elif err_prob >= thresh:
+                best_err_cls = max(
+                    (ERR_SUB, p_sub),
+                    (ERR_DEL, p_del),
+                    (ERR_ADD, p_add),
+                    key=lambda kv: kv[1],
+                )[0]
+                if best_err_cls == ERR_DEL:
+                    actual_phone = "[DELETION]"
+                    pred_class_name = "deletion"
+                elif best_err_cls == ERR_ADD:
+                    actual_phone = "[ADDITION]"
+                    pred_class_name = "addition"
+                else:
+                    pred_class_name = "substitution"
+                    diagnosed = None
+                    if span_ctc is not None:
                         top_indices = torch.topk(span_ctc, k=min(12, span_ctc.shape[0])).indices.cpu().tolist()
+                        best_typ = None
+                        best_any = None
                         for tid in top_indices:
                             cand_phone = vocab[tid] if tid < len(vocab) else ""
                             if not cand_phone or cand_phone in ("<pad>", "<unk>", "|"):
                                 continue
                             cand_feat = get_features(cand_phone)
                             cand_is_vowel = cand_feat.is_vowel if cand_feat else False
-                            # Consonants must never be substituted by vowels and vice-versa
                             if cand_is_vowel != target_is_vowel:
                                 continue
                             cand_base = cand_phone.rstrip("012")
                             if cand_base == target_base:
-                                best_cand = target_phone
-                                break
-
-                            cand_logit = span_ctc[tid].item()
-                            margin = cand_logit - target_logit
-
-                            is_typ = cand_base in typs
-                            manner_match = (cand_feat and target_feat and cand_feat.manner == target_feat.manner)
-
-                            # Softened / calibrated acoustic threshold:
-                            if target_is_vowel:
-                                # Vowels: only test phonologically typical L2 pairs, ignoring non-typical pairs (coarticulation artifacts)
-                                if not is_typ:
-                                    continue
-                                thresh = 1.8
-                                if margin >= thresh and err_prob >= 0.08:
-                                    best_cand = cand_phone
-                                    cand_margin = margin
-                                    break
-                            else:
-                                # Consonants: 1.2 for typical L2 pairs (CH->SH, TH->T/S, Z->S), 2.2 for manner match, 3.2 for dissimilar
-                                thresh = 1.2 if is_typ else (2.2 if manner_match else 3.2)
-                                if margin >= thresh and (is_typ or err_prob >= 0.15):
-                                    best_cand = cand_phone
-                                    cand_margin = margin
-                                    break
-
-                        if best_cand and best_cand.rstrip("012") != target_base:
-                            actual_phone = best_cand
-                            pred_class_name = "substitution"
-                            is_suspicious = True
-                            err_prob = max(err_prob, min(0.90, 0.50 + cand_margin * 0.12))
-
-            # 3. Model Prior Fallback if no acoustic substitution triggered
-            if not is_suspicious:
-                thresh = float(sensitivity_threshold)
-                if pred_class_id == ERR_DEL and p_del >= max(0.40, thresh) and p_del > p_correct:
-                    actual_phone = "[DELETION]"
-                    pred_class_name = "deletion"
-                    is_suspicious = True
-                elif pred_class_id == ERR_ADD and p_add >= max(0.40, thresh) and p_add > p_correct:
-                    actual_phone = "[ADDITION]"
-                    pred_class_name = "addition"
-                    is_suspicious = True
-                elif pred_class_id == ERR_SUB and p_sub >= max(0.45, thresh) and p_sub > p_correct:
-                    actual_phone = typs[0] if typs else "[SUBSTITUTION]"
-                    pred_class_name = "substitution"
-                    is_suspicious = True
+                                continue
+                            if cand_base in typs and best_typ is None:
+                                best_typ = cand_phone
+                            if best_any is None:
+                                best_any = cand_phone
+                        diagnosed = best_typ or best_any
+                    actual_phone = diagnosed or (typs[0] if typs else "[SUBSTITUTION]")
+                is_suspicious = True
 
             # If target phone equals actual phone, it is NOT an error
             if actual_phone.rstrip("012") == target_phone.rstrip("012") and pred_class_name not in ("deletion", "addition"):

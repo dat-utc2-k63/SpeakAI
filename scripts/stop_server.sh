@@ -36,7 +36,6 @@ stop_pid_file() {
 
 stop_pid_file "Next.js Web" "$RUN_DIR/web.pid"
 stop_pid_file "FastAPI AI GPU" "$RUN_DIR/backend.pid"
-stop_pid_file "Qdrant Vector DB" "$RUN_DIR/qdrant.pid"
 
 if [[ "$STOP_ALL" -eq 1 ]]; then
   echo "Đang dừng Nginx và PostgreSQL..."

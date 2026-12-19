@@ -194,3 +194,102 @@ export async function adminCleanupDraftAssessments(): Promise<number> {
   );
   return res.deletedCount || 0;
 }
+
+export interface AsrTrainingSample {
+  id: string;
+  assessment_id: string;
+  assessment_title: string | null;
+  turn_index: number;
+  teacher_id: string | null;
+  teacher_name: string | null;
+  student_name: string | null;
+  role: 'student' | 'teacher';
+  teacher_prompt: string | null;
+  asr_before: string;
+  human_after: string;
+  audio_url: string;
+  full_audio_url: string | null;
+  duration_sec: number;
+  was_edited: boolean;
+  transcript_reviewed: boolean;
+  created_at: string;
+}
+
+export interface AsrDatasetStats {
+  totalSamples: number;
+  reviewedSamples: number;
+  editedCount: number;
+  verifiedUnchangedCount: number;
+  studentCount: number;
+  teacherCount: number;
+  assessmentCount: number;
+  totalDurationSec: number;
+}
+
+export interface AdminAsrDatasetResponse {
+  stats: AsrDatasetStats;
+  items: AsrTrainingSample[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export async function fetchAdminAsrDatasetPage({
+  page = 1,
+  pageSize = 15,
+  role = '',
+  reviewedOnly = false,
+  edited = '',
+  fromDate = '',
+  toDate = '',
+  search = '',
+}: {
+  page?: number;
+  pageSize?: number;
+  role?: string;
+  reviewedOnly?: boolean;
+  edited?: string;
+  fromDate?: string;
+  toDate?: string;
+  search?: string;
+} = {}): Promise<AdminAsrDatasetResponse> {
+  const params = new URLSearchParams({
+    page: String(page),
+    pageSize: String(pageSize),
+  });
+  if (role) params.set('role', role);
+  if (reviewedOnly) params.set('reviewedOnly', 'true');
+  if (edited) params.set('edited', edited);
+  if (fromDate) params.set('fromDate', fromDate);
+  if (toDate) params.set('toDate', toDate);
+  if (search) params.set('search', search);
+  return apiFetch<AdminAsrDatasetResponse>(`/api/admin/asr-dataset?${params.toString()}`, {
+    cache: 'no-store',
+  });
+}
+
+export function buildAdminAsrExportUrl({
+  role = 'all',
+  reviewedOnly = false,
+  onlyEdited = false,
+  includeFullAudio = false,
+  fromDate = '',
+  toDate = '',
+}: {
+  role?: 'all' | 'student' | 'teacher';
+  reviewedOnly?: boolean;
+  onlyEdited?: boolean;
+  includeFullAudio?: boolean;
+  fromDate?: string;
+  toDate?: string;
+} = {}): string {
+  const params = new URLSearchParams({
+    role,
+    reviewedOnly: String(reviewedOnly),
+    onlyEdited: String(onlyEdited),
+    includeFullAudio: String(includeFullAudio),
+  });
+  if (fromDate) params.set('fromDate', fromDate);
+  if (toDate) params.set('toDate', toDate);
+  return `/api/admin/asr-dataset/export?${params.toString()}`;
+}

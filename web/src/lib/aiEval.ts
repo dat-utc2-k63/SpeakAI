@@ -161,11 +161,15 @@ function buildExaminerSystemPrompt(taskType = ''): string {
 {"feedback_summary":"<1-2 câu VI nhận xét ngắt nghỉ, trọng âm, ngữ điệu>"}`;
   }
 
-  return `Giám khảo IELTS Speaking (1.0-9.0, bước 0.5; PR đã đo sẵn, không tính score_total). Chấm theo Q và A:
-- fc: 7.5=mở rộng mạch lạc; 7.0=trả lời trực diện/đánh vần rõ; 6.5=ngập ngừng/lệch nhẹ; <=6.0=cụt không động từ/thiếu danh từ chính; <=3.0=lạc đề.
-- lr: 7.5-8.0=từ cụ thể/B2-C1; 7.0=từ vựng phù hợp; 6.0-6.5=lặp/tối giản/dùng tính từ thay danh từ.
-- gra: 8.5=câu phức chuẩn; 8.0=câu đơn/đánh vần chuẩn; 7.0-7.5=liệt kê/lấn cấn nhẹ; 6.5=1 lỗi rõ (thiếu a/an, -s); <=6.0=lỗi cấu trúc nặng/cụm cụt.
-grammar_errors: chỉ trích nguyên văn lỗi có thật trong A (không có lỗi -> []). Trả JSON:
+  return `Giám khảo IELTS Speaking chính thức (thang điểm thật 1.0-9.0, 1 chữ số thập phân; PR đã đo sẵn, không tính score_total).
+QUY TẮC VĂN NÓI BẮT BUỘC: ĐÂY LÀ BẢN CHÉP LỜI VĂN NÓI (ASR TRANSCRIPT). TUYỆT ĐỐI KHÔNG bắt lỗi và KHÔNG nhận xét về viết hoa/viết thường, dấu câu (dấu chấm, dấu phẩy, dấu chấm hỏi, dấu ba chấm), khoảng trắng, dấu gạch nối đánh vần (S-O-P-H-I-A), hay cách viết số (8 vs eight). CHỈ bắt lỗi ngữ pháp văn nói thật sự (thiếu mạo từ/số nhiều/động từ to-be, sai chia động từ, sai đại từ, dùng sai từ loại, thiếu chủ ngữ/động từ).
+Mốc điểm IELTS Speaking thật:
+- 2.0-3.0: không thành câu / từ đơn rời rạc / lạc đề.
+- 3.0-4.5 (A1-A2): câu trả lời ngắn kiểu học thuộc (3-10 từ), ít mở rộng ý, ngập ngừng, từ vựng cơ bản lặp lại, câu đơn và còn lỗi ngữ pháp nền tảng.
+- 5.0-6.0 (B1-B2): nói nhiều câu có lý do/ví dụ, từ vựng khá, bắt đầu dùng câu phức dù còn lỗi.
+- 6.5-7.5 (B2+-C1): triển khai ý dài tự nhiên, từ vựng linh hoạt, nhiều câu phức chính xác.
+- 8.0-9.0 (C1+-C2): trôi chảy, tự nhiên, chính xác gần như bản xứ.
+grammar_errors: chỉ trích nguyên văn lỗi văn nói có thật trong A (không có lỗi -> []). Trả JSON:
 {"fc":<1.0-9.0>,"lr":<1.0-9.0>,"gra":<1.0-9.0>,"relevance_level":"too_short"|"irrelevant"|"partially_relevant"|"relevant"|"excellent","grammar_errors":[{"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"feedback_summary":"<1-2 câu VI>","better_expression":"<1 câu mẫu nâng cao>"}`;
 }
 
@@ -204,11 +208,76 @@ function clampScore(val: unknown, min = 0, max = 10): number {
   return Math.round(Math.max(min, Math.min(max, num)) * 10) / 10;
 }
 
-function roundToHalf(val: unknown, min = 1.0, max = 9.0): number {
+function roundToTenth(val: unknown, min = 1.0, max = 9.0): number {
   const num = Number(val);
-  if (Number.isNaN(num)) return 7.0;
+  if (Number.isNaN(num)) return 4.0;
   const clamped = Math.max(min, Math.min(max, num));
-  return Math.round(clamped * 2) / 2;
+  return Math.round(clamped * 10) / 10;
+}
+
+const SPOKEN_NUMBER_WORDS: Record<string, string> = {
+  zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5',
+  six: '6', seven: '7', eight: '8', nine: '9', ten: '10',
+  eleven: '11', twelve: '12', thirteen: '13', fourteen: '14', fifteen: '15',
+  sixteen: '16', seventeen: '17', eighteen: '18', nineteen: '19', twenty: '20',
+};
+
+const FORMATTING_COMPLAINT_RE =
+  /(viết\s*hoa|chữ\s*hoa|viết\s*thường|dấu\s*câu|dấu\s*chấm|dấu\s*phẩy|dấu\s*hỏi|dấu\s*chấm\s*than|dấu\s*gạch\s*nối|dấu\s*ba\s*chấm|khoảng\s*trắng|capitaliz|uppercase|lowercase|punctuation|hyphen|question\s*mark|period|full\s*stop|comma)/i;
+
+function normalizeSpokenForCompare(text: string): string {
+  return (text || '')
+    .toLowerCase()
+    .replace(/[’‘`´]/g, "'")
+    .replace(/[^a-z0-9'\s]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((tok) => SPOKEN_NUMBER_WORDS[tok] ?? tok)
+    .join(' ');
+}
+
+export function filterSpokenGrammarErrors(
+  errors: unknown,
+  dialogueTurns?: DialogueTurn[],
+): NonNullable<AiEvalResult['grammar_errors']> {
+  if (!Array.isArray(errors)) return [];
+  const teacherTurnIndices = new Set<number>();
+  if (Array.isArray(dialogueTurns)) {
+    dialogueTurns.forEach((t, idx) => {
+      if (t.role === 'teacher' || t.speaker === 'Teacher') {
+        teacherTurnIndices.add(idx + 1);
+      }
+    });
+  }
+
+  const out: NonNullable<AiEvalResult['grammar_errors']> = [];
+  for (const raw of errors) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as { turn_index?: number; error_text?: string; fix?: string; explanation?: string };
+    if (item.turn_index != null && teacherTurnIndices.has(Number(item.turn_index))) {
+      continue;
+    }
+    const errText = String(item.error_text || '').trim();
+    const fixText = String(item.fix || '').trim();
+    const expl = String(item.explanation || '').trim();
+    if (!errText || !fixText) continue;
+
+    const normErr = normalizeSpokenForCompare(errText);
+    const normFix = normalizeSpokenForCompare(fixText);
+    // Drop pure capitalization / punctuation / spacing / hyphen / digit-formatting diffs
+    if (normErr && normErr === normFix) continue;
+    // Drop explanations that only complain about capitalization/punctuation unless words clearly changed in grammar
+    if (FORMATTING_COMPLAINT_RE.test(expl) && normErr.replace(/\s+/g, '') === normFix.replace(/\s+/g, '')) {
+      continue;
+    }
+    out.push({
+      ...(item.turn_index != null ? { turn_index: Number(item.turn_index) } : {}),
+      error_text: errText,
+      fix: fixText,
+      explanation: expl,
+    });
+  }
+  return out;
 }
 
 export function calibrateTotalScoreWithContext(
@@ -249,12 +318,12 @@ function fallbackHeuristicEval({
 }): AiEvalResult {
   const words = transcript.trim().split(/\s+/).filter(Boolean);
   const wordCount = words.length;
-  const rawPron = roundToHalf(
+  const rawPron = roundToTenth(
     pronunciationScores.p ??
     pronunciationScores.score_pronunciation ??
     pronunciationScores.accuracy ??
     pronunciationScores.total ??
-    6.5,
+    4.0,
   );
 
   if (taskType === 'read_aloud') {
@@ -280,14 +349,14 @@ function fallbackHeuristicEval({
     pronunciationScores.gra != null;
 
   const scoreContext = hasBackend4Pillars
-    ? roundToHalf(pronunciationScores.fc)
-    : roundToHalf(pronunciationScores.fluency ?? (wordCount <= 2 ? 6.0 : 7.0));
+    ? roundToTenth(pronunciationScores.fc)
+    : roundToTenth(pronunciationScores.fluency ?? (wordCount <= 4 ? 3.5 : 4.5));
   const scoreLexical = hasBackend4Pillars
-    ? roundToHalf(pronunciationScores.lr)
-    : roundToHalf(wordCount <= 2 ? 6.5 : 7.0);
+    ? roundToTenth(pronunciationScores.lr)
+    : roundToTenth(wordCount <= 4 ? 3.5 : 4.2);
   const scoreGrammar = hasBackend4Pillars
-    ? roundToHalf(pronunciationScores.gra)
-    : roundToHalf(wordCount <= 2 ? 6.5 : 7.0);
+    ? roundToTenth(pronunciationScores.gra)
+    : roundToTenth(wordCount <= 4 ? 3.5 : 4.2);
 
   const scoreTotal = clampScore((rawPron + scoreContext + scoreLexical + scoreGrammar) / 4, 1.0, 9.0);
   const relevance = wordCount <= 2 ? 'partially_relevant' : 'relevant';
@@ -321,6 +390,7 @@ export async function evaluateAnswerWithLlm({
   transcript = '',
   pronunciationScores = {},
   gpuUrlFallback = '',
+  pauseInfo,
 }: {
   questionText: string;
   partTitle?: string;
@@ -331,13 +401,19 @@ export async function evaluateAnswerWithLlm({
   transcript?: string;
   pronunciationScores?: Partial<PronunciationScores>;
   gpuUrlFallback?: string;
+  pauseInfo?: {
+    pause_count?: number;
+    max_pause_sec?: number;
+    pause_annotated?: string;
+    speech_wpm?: number;
+  };
 }): Promise<AiEvalResult> {
   const runtime = await syncLlmConfigFromSupabase();
   const cleanTranscript = (transcript || '').trim();
   const acc = Number(pronunciationScores.p ?? pronunciationScores.score_pronunciation ?? pronunciationScores.accuracy) || 0;
   const flu = Number(pronunciationScores.fc ?? pronunciationScores.fluency) || 0;
   const pro = Number(pronunciationScores.prosodic) || acc;
-  const rawPronTotal = roundToHalf(
+  const rawPronTotal = roundToTenth(
     pronunciationScores.p ??
     pronunciationScores.score_pronunciation ??
     pronunciationScores.accuracy ??
@@ -364,9 +440,22 @@ export async function evaluateAnswerWithLlm({
   const taskRubric = getTaskSpecificRubric(taskType);
   const rubricLine = taskRubric ? `\nRule: ${taskRubric}` : '';
 
+  const pauseParts: string[] = [];
+  if (pauseInfo?.pause_count && pauseInfo.pause_count > 0) {
+    pauseParts.push(`pauses=${pauseInfo.pause_count}x (max ${(pauseInfo.max_pause_sec || 0).toFixed(1)}s)`);
+  }
+  if (pauseInfo?.speech_wpm && pauseInfo.speech_wpm > 0) {
+    pauseParts.push(`wpm=${Math.round(pauseInfo.speech_wpm)}`);
+  }
+  const pauseMetaLine = pauseParts.length > 0 ? `\nTiming: ${pauseParts.join(', ')}` : '';
+  const spokenTextForLlm =
+    pauseInfo?.pause_annotated && pauseInfo.pause_annotated.includes('[pause')
+      ? pauseInfo.pause_annotated
+      : cleanTranscript;
+
   const userContentText = `[${metaParts}]
 Q: "${questionText || 'N/A'}"${refLine}${rubricLine}
-A: "${cleanTranscript}"
+A: "${spokenTextForLlm}"${pauseMetaLine}
 PR=${rawPronTotal.toFixed(1)}/9.0`;
 
   const userMessageContent = isPictureTask
@@ -427,19 +516,17 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
     const { parsed, usedModel } = evalResult;
 
     const llmGrammar =
-      taskType === 'read_aloud' ? null : roundToHalf(parsed.gra ?? parsed.score_grammar, 1.0, 9.0);
+      taskType === 'read_aloud' ? null : roundToTenth(parsed.gra ?? parsed.score_grammar, 1.0, 9.0);
     const llmContext =
       taskType === 'read_aloud'
         ? null
-        : roundToHalf(parsed.fc ?? parsed.score_fluency_coherence ?? parsed.score_context, 1.0, 9.0);
+        : roundToTenth(parsed.fc ?? parsed.score_fluency_coherence ?? parsed.score_context, 1.0, 9.0);
     const llmLexical =
       taskType === 'read_aloud'
         ? null
-        : roundToHalf(parsed.lr ?? parsed.score_lexical ?? parsed.gra ?? parsed.score_grammar, 1.0, 9.0);
+        : roundToTenth(parsed.lr ?? parsed.score_lexical ?? parsed.gra ?? parsed.score_grammar, 1.0, 9.0);
 
-    // Unify with Python backend's calibrated 4-pillar pipeline (WavLM + SpeechOcean762 + Local NLP + DeepSeek):
-    // - Preserve acoustic fluency contribution on FC (65% LLM coherence + 35% backend acoustic fluency)
-    // - Keep 0.5 band steps on all 4 criteria, pure arithmetic mean rounded to 1 decimal for Overall
+    // Unify with Python backend's calibrated true-IELTS 4-pillar pipeline (1-decimal precision)
     const backendFc =
       pronunciationScores.fc != null && !Number.isNaN(Number(pronunciationScores.fc))
         ? Number(pronunciationScores.fc)
@@ -452,7 +539,7 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
       taskType === 'read_aloud' || llmContext == null
         ? null
         : !isPictureTask && backendFc != null && backendFc >= 1.0
-          ? roundToHalf(0.65 * llmContext + 0.35 * backendFc, 1.0, 9.0)
+          ? roundToTenth(0.75 * llmContext + 0.25 * backendFc, 1.0, 9.0)
           : llmContext;
     const scoreLexical = llmLexical;
     const relevanceLevel =
@@ -488,9 +575,9 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
       score_context: scoreContext,
       relevance_level: relevanceLevel,
       grammar_errors:
-        taskType === 'read_aloud' || !Array.isArray(parsed.grammar_errors)
+        taskType === 'read_aloud'
           ? []
-          : (parsed.grammar_errors as AiEvalResult['grammar_errors']),
+          : filterSpokenGrammarErrors(parsed.grammar_errors),
       feedback_summary: String(parsed.feedback_summary || 'Đã hoàn thành phân tích câu trả lời.'),
       better_expression: String(parsed.better_expression || ''),
       is_fallback: false,
@@ -509,16 +596,17 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
 }
 
 function buildDialogueExaminerSystemPrompt(hasBeIelts4: boolean): string {
-  const sharedRules = `CHỈ đánh giá lượt S (KHÔNG bắt lỗi T). turn_index khớp số dòng (1-based) của S; error_text trích nguyên văn từ S (không lỗi -> []).
+  const spokenRule = `QUY TẮC VĂN NÓI BẮT BUỘC: Đây là bản chép lời NÓI (ASR transcript). TUYỆT ĐỐI KHÔNG bắt lỗi và KHÔNG nhận xét về viết hoa/viết thường, dấu câu (dấu chấm, dấu phẩy, dấu chấm hỏi, dấu ba chấm), khoảng trắng, dấu gạch nối đánh vần (S-O-P-H-I-A), hay cách viết số (8 vs eight). CHỈ bắt lỗi ngữ pháp văn nói thật sự (thiếu mạo từ/số nhiều/động từ to-be, sai hòa hợp chủ-vị/đại từ, sai từ loại, thiếu chủ ngữ/động từ).`;
+  const sharedRules = `CHỈ đánh giá lượt S (KHÔNG bắt lỗi T). turn_index khớp số dòng (1-based) của S; error_text trích nguyên văn từ S (không lỗi -> []). ${spokenRule}
 Trả JSON:`;
 
   if (hasBeIelts4) {
     return `Giám khảo IELTS Speaking (điểm PR/FC/LR/GRA đã có sẵn, KHÔNG chấm lại). ${sharedRules}
-{"conversation_summary":"<2-3 câu VI theo 4 tiêu chí>","grammar_errors":[{"turn_index":<int>,"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"communication_tips":["<gợi ý VI 1>","<gợi ý VI 2>"],"better_dialogue_expressions":["<câu mẫu EN 1>","<câu mẫu EN 2>"]}`;
+{"conversation_summary":"<2-4 câu VI ngắn gọn, khách quan theo 4 tiêu chí IELTS (FC, LR, GRA, PR), tập trung điểm mạnh và lỗi nói thực tế>","grammar_errors":[{"turn_index":<int>,"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"communication_tips":["<gợi ý luyện nói VI 1>","<gợi ý luyện nói VI 2>"],"better_dialogue_expressions":["<câu mẫu EN 1>","<câu mẫu EN 2>"]}`;
   }
 
-  return `Giám khảo IELTS Speaking (1.0-9.0, bước 0.5; PR đã có sẵn, chấm FC/LR/GRA cho S). ${sharedRules}
-{"fc":<1.0-9.0>,"lr":<1.0-9.0>,"gra":<1.0-9.0>,"conversation_summary":"<2-3 câu VI theo 4 tiêu chí>","grammar_errors":[{"turn_index":<int>,"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"communication_tips":["<gợi ý VI 1>","<gợi ý VI 2>"],"better_dialogue_expressions":["<câu mẫu EN 1>","<câu mẫu EN 2>"]}`;
+  return `Giám khảo IELTS Speaking chính thức (1.0-9.0, 1 chữ số thập phân; PR đã có sẵn, chấm FC/LR/GRA cho S; câu trả lời ngắn kiểu A1-A2 đạt 3.0-4.5, B1-B2 đạt 5.0-6.5, C1-C2 đạt 7.0-9.0). ${sharedRules}
+{"fc":<1.0-9.0>,"lr":<1.0-9.0>,"gra":<1.0-9.0>,"conversation_summary":"<2-4 câu VI theo 4 tiêu chí IELTS>","grammar_errors":[{"turn_index":<int>,"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"communication_tips":["<gợi ý luyện nói VI 1>","<gợi ý luyện nói VI 2>"],"better_dialogue_expressions":["<câu mẫu EN 1>","<câu mẫu EN 2>"]}`;
 }
 
 function fallbackConversationHeuristic({
@@ -645,7 +733,18 @@ export async function evaluateConversationWithAi({
   const conversationTranscript = dialogueTurns
     .map((t, idx) => {
       const tag = t.role === 'teacher' || t.speaker === 'Teacher' ? 'T' : 'S';
-      return `${idx + 1}.${tag}: ${(t.transcript || '').trim()}`;
+      const baseText =
+        tag === 'S' && t.pause_annotated && t.pause_annotated.includes('[pause')
+          ? t.pause_annotated.trim()
+          : (t.transcript || '').trim();
+      const extra: string[] = [];
+      if (tag === 'S' && (t.pause_count || 0) > 0) {
+        extra.push(`pause:${t.pause_count}x/${(t.max_pause_sec || 0).toFixed(1)}s`);
+      }
+      if (tag === 'S' && (t.speech_wpm || 0) > 0) {
+        extra.push(`wpm:${Math.round(t.speech_wpm || 0)}`);
+      }
+      return `${idx + 1}.${tag}: ${baseText}${extra.length ? ` (${extra.join(', ')})` : ''}`;
     })
     .join('\n');
 
@@ -682,21 +781,19 @@ export async function evaluateConversationWithAi({
       }
     }
 
-    const studentGrammarErrors = Array.isArray(parsed.grammar_errors)
-      ? (parsed.grammar_errors as AiEvalResult['grammar_errors'])
-      : [];
+    const studentGrammarErrors = filterSpokenGrammarErrors(parsed.grammar_errors, dialogueTurns);
 
     // Preserve calibrated per-turn IELTS 4-pillar averages from Backend when available
     const finalPr = rawPronTotal;
     const finalFc = hasBeIelts4
       ? beFc!
-      : roundToHalf(parsed.fc ?? parsed.score_fluency_coherence ?? parsed.score_context, 1.0, 9.0);
+      : roundToTenth(parsed.fc ?? parsed.score_fluency_coherence ?? parsed.score_context, 1.0, 9.0);
     const finalLr = hasBeIelts4
       ? beLr!
-      : roundToHalf(parsed.lr ?? parsed.score_lexical ?? parsed.gra ?? parsed.score_grammar, 1.0, 9.0);
+      : roundToTenth(parsed.lr ?? parsed.score_lexical ?? parsed.gra ?? parsed.score_grammar, 1.0, 9.0);
     const finalGra = hasBeIelts4
       ? beGra!
-      : roundToHalf(parsed.gra ?? parsed.score_grammar, 1.0, 9.0);
+      : roundToTenth(parsed.gra ?? parsed.score_grammar, 1.0, 9.0);
     const finalTotal = hasBeIelts4
       ? (beTotal ?? clampScore((finalPr + finalFc + finalLr + finalGra) / 4.0, 1.0, 9.0))
       : clampScore((finalPr + finalFc + finalLr + finalGra) / 4.0, 1.0, 9.0);

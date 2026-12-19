@@ -103,6 +103,9 @@ class Predictor:
                 self.config["wavlm"]["lora_r"] = lora_info["lora_r"]
                 self.config["wavlm"].setdefault("lora_alpha", lora_info["lora_alpha"])
                 self.config["wavlm"]["lora_target_modules"] = lora_info["lora_target_modules"]
+            if "multitask" not in self.config:
+                self.config["multitask"] = {}
+            self.config["multitask"]["use_canon_conditioning"] = any("canon_emb." in k for k in sd_sample.keys())
 
         # Load weights on CPU first, cast to float16 BEFORE moving to GPU to eliminate FP32 VRAM spike
         self.model = PronunciationAssessmentModel(self.config)
@@ -275,6 +278,9 @@ class L2MDDPredictor:
         inf = self.config.get("inference") or {}
         md = inf.get("max_duration_sec")
         self.max_duration_sec = None if md is None or md <= 0 else float(md)
+        l2_cfg = self.config.get("l2_mdd") or {}
+        self.temperature = float(l2_cfg.get("temperature", 1.2389))
+        self.default_sensitivity = float(l2_cfg.get("sensitivity_threshold", 0.60))
         self.cmudict = CMUDict(self.config["paths"].get("cmudict_path"))
 
     def to(self, device: str | torch.device) -> "L2MDDPredictor":
@@ -297,10 +303,11 @@ class L2MDDPredictor:
         self,
         audio: str,
         transcript: str,
-        sensitivity: float = 0.25,
+        sensitivity: Optional[float] = None,
         apply_preprocess: bool = True,
     ) -> Dict[str, Any]:
-        """Scan all phonemes in the utterance using L2-MDD and generate ASHA diagnoses."""
+        """Scan all phonemes in the utterance using calibrated L2-MDD and generate ASHA diagnoses."""
+        eff_sensitivity = self.default_sensitivity if sensitivity is None else float(sensitivity)
         wav = load_waveform(audio, self.preprocess, apply_preprocess=apply_preprocess)
         tokens, words, ranges = self._phones_from_text(transcript)
         if not tokens:
@@ -328,7 +335,8 @@ class L2MDDPredictor:
             words=words,
             word_phone_ranges=ranges,
             word_ipas=word_ipas,
-            sensitivity_threshold=sensitivity,
+            sensitivity_threshold=eff_sensitivity,
+            temperature=self.temperature,
         )
         res["words"] = words
         res["word_ipas"] = word_ipas

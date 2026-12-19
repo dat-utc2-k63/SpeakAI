@@ -23,6 +23,7 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
+import { WordPronunciationHighlight } from '../AiFeedbackBlocks';
 import { evaluateAnswerWithLlm } from '@/lib/aiEval';
 import {
   assessSingleAnswer,
@@ -303,6 +304,17 @@ export function PracticeSessionRunner({
       const sData = gpuRes.student || {};
       const transcript = (sData.transcript || '').trim();
       const rawScores = sData.scores || { total: 0, accuracy: 0, fluency: 0, prosodic: 0 };
+      const studentTurns = (gpuRes.dialogue?.turns || []).filter((t) => t.role !== 'teacher');
+      const pauseCount = studentTurns.reduce((sum, t) => sum + Number(t.pause_count || 0), 0);
+      const maxPauseSec = studentTurns.reduce((mx, t) => Math.max(mx, Number(t.max_pause_sec || 0)), 0);
+      const pauseAnnotated = studentTurns
+        .map((t) => (t.pause_annotated || t.transcript || '').trim())
+        .filter(Boolean)
+        .join(' ');
+      const avgWpmVals = studentTurns.map((t) => Number(t.speech_wpm || 0)).filter((v) => v > 0);
+      const speechWpm = avgWpmVals.length
+        ? avgWpmVals.reduce((a, b) => a + b, 0) / avgWpmVals.length
+        : undefined;
 
       const llmEval = await evaluateAnswerWithLlm({
         questionText: q.question_text,
@@ -314,6 +326,15 @@ export function PracticeSessionRunner({
         transcript,
         pronunciationScores: rawScores,
         gpuUrlFallback: gpuUrl,
+        pauseInfo:
+          pauseCount > 0 || maxPauseSec >= 0.65 || speechWpm
+            ? {
+                pause_count: pauseCount,
+                max_pause_sec: maxPauseSec,
+                pause_annotated: pauseCount > 0 ? pauseAnnotated : undefined,
+                speech_wpm: speechWpm,
+              }
+            : undefined,
       });
 
       const mergedResultJson: AssessmentResultJson = {
@@ -868,32 +889,97 @@ export function PracticeSessionRunner({
           <div className="space-y-3">
             {entries.map((entry, i) => {
               const gem = entry.result_json?.llm_eval;
+              const prScore = entry.score_accuracy ?? 0;
+              const fcScore = entry.score_context ?? gem?.score_fluency_coherence ?? null;
+              const lrScore = entry.score_lexical ?? gem?.score_lexical ?? null;
+              const graScore = entry.score_grammar ?? gem?.score_grammar ?? null;
+              const gErrs = gem?.grammar_errors || [];
               return (
                 <div
                   key={entry.question.id}
-                  className="rounded-2xl border border-slate-200 bg-slate-50/65 p-4 space-y-2.5"
+                  className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 shadow-sm"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-sm font-semibold text-slate-900">
-                      <span className="text-blue-600">
-                        Câu {entry.question.order_num || i + 1}:
-                      </span>{' '}
-                      {entry.question.question_text}
-                    </div>
-                    <span className={`text-lg font-extrabold tabular-nums ${scoreTextColorClass(entry.score_total)}`}>
-                      {entry.score_total.toFixed(1)}
-                    </span>
+                  <div className="text-sm font-bold text-slate-900">
+                    <span className="text-blue-600">
+                      Câu {entry.question.order_num || i + 1}:
+                    </span>{' '}
+                    {entry.question.question_text}
                   </div>
-                  {entry.transcript && (
-                    <p className="text-xs italic text-slate-600">
-                      &ldquo;{entry.transcript}&rdquo;
-                    </p>
+
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                    <div className="rounded-xl border border-blue-200 bg-blue-50/75 p-2 text-center">
+                      <div className="text-[10px] font-bold uppercase text-blue-700">Điểm tổng</div>
+                      <div className={`text-lg font-extrabold tabular-nums ${scoreTextColorClass(entry.score_total)}`}>
+                        {Number(entry.score_total || 0).toFixed(1)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-2 text-center">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Phát âm (PR)</div>
+                      <div className={`text-base font-bold tabular-nums ${scoreTextColorClass(prScore)}`}>
+                        {Number(prScore).toFixed(1)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-2 text-center">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Mạch lạc (FC)</div>
+                      <div className={`text-base font-bold tabular-nums ${fcScore != null ? scoreTextColorClass(fcScore) : 'text-slate-400'}`}>
+                        {fcScore != null ? Number(fcScore).toFixed(1) : '—'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-2 text-center">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Từ vựng (LR)</div>
+                      <div className={`text-base font-bold tabular-nums ${lrScore != null ? scoreTextColorClass(lrScore) : 'text-slate-400'}`}>
+                        {lrScore != null ? Number(lrScore).toFixed(1) : '—'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-2 text-center">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Ngữ pháp (GRA)</div>
+                      <div className={`text-base font-bold tabular-nums ${graScore != null ? scoreTextColorClass(graScore) : 'text-slate-400'}`}>
+                        {graScore != null ? Number(graScore).toFixed(1) : '—'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {(entry.transcript || entry.result_json?.dialogue?.turns?.length) && (
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-3">
+                      <WordPronunciationHighlight
+                        resultJson={entry.result_json}
+                        fallbackTranscript={entry.transcript || ''}
+                      />
+                    </div>
                   )}
+
                   {gem?.feedback_summary && (
                     <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900">
                       {gem.feedback_summary}
                     </div>
                   )}
+
+                  {gErrs.length > 0 && (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50/75 p-3 space-y-1.5 text-xs">
+                      <div className="flex items-center gap-1.5 font-bold text-rose-700">
+                        <AlertCircle className="h-3.5 w-3.5" />
+                        Lỗi ngữ pháp cần sửa ({gErrs.length}):
+                      </div>
+                      {gErrs.map((err, eIdx) => (
+                        <div key={eIdx} className="pl-2.5 border-l-2 border-rose-400 space-y-0.5">
+                          <div>
+                            <span className="text-rose-600 line-through">{err.error_text}</span>{' '}
+                            <span className="text-slate-400">→</span>{' '}
+                            <span className="font-bold text-emerald-700">{err.fix}</span>
+                          </div>
+                          {err.explanation && <div className="text-slate-600">{err.explanation}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {gem?.better_expression && (
+                    <div className="rounded-xl border border-sky-200 bg-sky-50/75 p-2.5 text-xs text-slate-700">
+                      <strong className="text-sky-800">Câu mẫu gợi ý:</strong>{' '}
+                      <span className="italic">&ldquo;{gem.better_expression}&rdquo;</span>
+                    </div>
+                  )}
+
                   {entry.audio_url && <audio controls src={entry.audio_url} className="h-9 w-full" />}
                 </div>
               );
@@ -1472,9 +1558,12 @@ export function PracticeSessionRunner({
             )}
           </div>
 
-          {currentSavedAnswer.transcript && (
-            <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5 text-sm italic text-slate-800">
-              &ldquo;{currentSavedAnswer.transcript}&rdquo;
+          {(currentSavedAnswer.transcript || currentSavedAnswer.result_json?.dialogue?.turns?.length) && (
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5">
+              <WordPronunciationHighlight
+                resultJson={currentSavedAnswer.result_json}
+                fallbackTranscript={currentSavedAnswer.transcript || ''}
+              />
             </div>
           )}
 

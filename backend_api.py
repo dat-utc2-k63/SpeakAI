@@ -138,12 +138,6 @@ def _initialize_local_runtime():
             _runtime_pipeline = SpeakingPipeline()
             _runtime_embedder = _runtime_pipeline.diarizer.embedder
             print("✅ [Startup] SpeakAI Local Pipeline & ERes2NetEmbedder sẵn sàng!", flush=True)
-            try:
-                from infer.rag_store import get_rag_store
-
-                threading.Thread(target=get_rag_store().warm_up, daemon=True).start()
-            except Exception:
-                pass
     return _runtime_pipeline
 
 
@@ -453,6 +447,7 @@ def _enqueue_assessment(
     reference_text: Optional[str] = None,
     task_type: Optional[str] = None,
     require_review: bool = False,
+    student_name: Optional[str] = None,
 ) -> JSONResponse:
     task_id = str(uuid.uuid4())
     with _tasks_lock:
@@ -493,6 +488,7 @@ def _enqueue_assessment(
         reference_text,
         task_type,
         require_review,
+        student_name,
     )
     return JSONResponse({"success": True, "task_id": task_id})
 
@@ -567,6 +563,7 @@ def assess_start_api(
     student_embeddings_json: str = Form("[]"),
     score_teacher: bool = Form(False),
     require_review: bool = Form(False),
+    student_name: Optional[str] = Form(None),
     user: dict = Depends(require_active_user),
 ):
     if user.get("role") not in ("teacher", "admin", "authenticated"):
@@ -578,6 +575,7 @@ def assess_start_api(
             status_code=403,
         )
     try:
+        clean_student_name = (student_name or "").strip() or None
         return _enqueue_assessment(
             background_tasks,
             audio,
@@ -587,6 +585,7 @@ def assess_start_api(
             score_teacher=_parse_bool_flag(score_teacher, default=False),
             diarize=True,
             require_review=_parse_bool_flag(require_review, default=False),
+            student_name=clean_student_name,
         )
     except Exception as e:
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -673,6 +672,12 @@ def _clean_turn_item(
     elig = item.get("eligibility_reason")
     if elig and elig != "scored":
         cleaned["eligibility_reason"] = elig
+    if item.get("teacher_prompt"):
+        cleaned["teacher_prompt"] = str(item["teacher_prompt"])
+    if item.get("was_edited"):
+        cleaned["was_edited"] = True
+        if item.get("asr_before"):
+            cleaned["asr_before"] = str(item["asr_before"])
     if include_audio:
         audio_url = _path_to_public_url(item.get("audio"), public_url)
         if audio_url:
@@ -686,6 +691,16 @@ def _clean_turn_item(
     errors = item.get("errors")
     if isinstance(errors, dict) and errors.get("phonemes"):
         cleaned["errors"] = {"phonemes": errors["phonemes"]}
+    if item.get("pause_count"):
+        cleaned["pause_count"] = int(item["pause_count"])
+    if item.get("max_pause_sec"):
+        cleaned["max_pause_sec"] = round(float(item["max_pause_sec"]), 2)
+    if item.get("total_pause_sec"):
+        cleaned["total_pause_sec"] = round(float(item["total_pause_sec"]), 2)
+    if item.get("speech_wpm"):
+        cleaned["speech_wpm"] = round(float(item["speech_wpm"]), 1)
+    if item.get("pause_annotated") and "[pause" in str(item["pause_annotated"]):
+        cleaned["pause_annotated"] = str(item["pause_annotated"])
     return cleaned
 
 
@@ -719,6 +734,8 @@ def _sanitize_assessment_result(raw_result: Dict[str, Any], public_url: Optional
         "student": student,
         "dialogue": {"turns": cleaned_turns},
     }
+    if raw_result.get("transcript_reviewed"):
+        out["transcript_reviewed"] = True
     if teacher is not None:
         out["teacher"] = teacher
     otf = raw_result.get("overall_transformer_feedback")
@@ -762,51 +779,6 @@ def _sanitize_review_turns(review_turns: list[dict], public_url: Optional[str]) 
     return sanitized
 
 
-def _extract_rag_correction_records(
-    orig_turns: list[dict],
-    confirmed_turns: list[dict],
-) -> list[dict]:
-    """Build Qdrant correction records only for turns whose transcript text was meaningfully edited."""
-    from infer.rag_store import is_meaningful_edit
-
-    orig_by_id = {int(t["turn_id"]): t for t in (orig_turns or []) if "turn_id" in t}
-    records: list[dict] = []
-    last_teacher_q = ""
-
-    for c_item in confirmed_turns or []:
-        if c_item.get("deleted"):
-            continue
-        tid = c_item.get("turn_id")
-        if tid is None:
-            continue
-        orig = orig_by_id.get(int(tid))
-        if orig is None:
-            continue
-        conf_text = " ".join(str(c_item.get("transcript") or "").strip().split())
-        if not conf_text:
-            continue
-
-        role_raw = str(c_item.get("role") or orig.get("role") or "student").strip().lower()
-        conf_role = "teacher" if role_raw in ("t", "teacher", "interviewer", "examiner") else "student"
-
-        orig_text = " ".join(str(orig.get("transcript") or "").strip().split())
-        if is_meaningful_edit(orig_text, conf_text):
-            tp = ""
-            if conf_role == "student":
-                tp = last_teacher_q or str(orig.get("teacher_prompt") or "").strip()
-            records.append({
-                "teacher_prompt": tp,
-                "asr_before": orig_text,
-                "human_after": conf_text,
-                "role": conf_role,
-            })
-
-        if conf_role == "teacher":
-            last_teacher_q = conf_text
-
-    return records
-
-
 def process_assessment(
     task_id: str,
     conv_path: str,
@@ -817,6 +789,7 @@ def process_assessment(
     reference_text: Optional[str] = None,
     task_type: Optional[str] = None,
     require_review: bool = False,
+    student_name: Optional[str] = None,
 ):
     global _gpu_active_task, _gpu_queue_count
     task_start_time = time.time()
@@ -857,6 +830,7 @@ def process_assessment(
                 teacher_embedding=teacher_emb,
                 student_embedding=student_emb,
                 score_teacher=score_teacher,
+                student_name=student_name,
                 progress_callback=lambda msg: tasks[task_id].update({"step": msg}),
             )
             if prepared.get("has_refs") and (prepared.get("review_turns") or []):
@@ -866,6 +840,7 @@ def process_assessment(
                     tasks[task_id]["_review_state"] = {
                         "prepared": prepared,
                         "score_teacher": score_teacher,
+                        "student_name": student_name,
                         "created_at": time.time(),
                         "stage1_time_sec": round(stage1_time, 2),
                     }
@@ -887,6 +862,7 @@ def process_assessment(
                 teacher_embedding=teacher_emb,
                 student_embedding=student_emb,
                 score_teacher=score_teacher,
+                student_name=student_name,
             )
         else:
             tasks[task_id]["step"] = "Đang phân tích embeddings..."
@@ -899,6 +875,7 @@ def process_assessment(
                 teacher_embedding=teacher_emb,
                 student_embedding=student_emb,
                 score_teacher=score_teacher,
+                student_name=student_name,
             )
 
         clean_result = _sanitize_assessment_result(raw_result, PUBLIC_URL)
@@ -1037,20 +1014,24 @@ def assess_confirm_api(
         task["step"] = "Đã xác nhận transcript. Đang chuẩn bị chấm điểm phát âm..."
 
     orig_turns = (review_state.get("prepared") or {}).get("review_turns") or []
-    rag_records = _extract_rag_correction_records(orig_turns, confirmed_dicts)
-    rag_saved_count = 0
-    if rag_records:
-        try:
-            from infer.rag_store import get_rag_store
-
-            rag_saved_count = get_rag_store().upsert_corrections(rag_records)
-        except Exception as rag_err:
-            print(f"[RAG] Upsert warning for task {task_id[:8]}: {rag_err}", flush=True)
+    orig_by_id = {int(t["turn_id"]): t for t in orig_turns if "turn_id" in t}
+    _norm_cmp = lambda s: re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+    edited_turns_count = 0
+    for c_item in confirmed_dicts:
+        if c_item.get("deleted"):
+            continue
+        tid = c_item.get("turn_id")
+        orig = orig_by_id.get(int(tid)) if tid is not None else None
+        if orig is None:
+            continue
+        orig_norm = _norm_cmp(str(orig.get("transcript") or ""))
+        conf_norm = _norm_cmp(str(c_item.get("transcript") or ""))
+        if orig_norm and conf_norm and orig_norm != conf_norm:
+            edited_turns_count += 1
 
     with _tasks_lock:
         if task_id in tasks:
-            tasks[task_id]["rag_saved_count"] = rag_saved_count
-            tasks[task_id]["edited_turns_count"] = len(rag_records)
+            tasks[task_id]["edited_turns_count"] = edited_turns_count
 
     background_tasks.add_task(
         process_confirmed_assessment,
@@ -1061,8 +1042,7 @@ def assess_confirm_api(
     return JSONResponse({
         "success": True,
         "task_id": task_id,
-        "edited_turns_count": len(rag_records),
-        "rag_saved_count": rag_saved_count,
+        "edited_turns_count": edited_turns_count,
     })
 
 
@@ -1382,13 +1362,6 @@ def health_check():
     completed_tasks = sum(1 for t in tasks.values() if t.get("status") == "completed")
     error_tasks = sum(1 for t in tasks.values() if t.get("status") == "error")
 
-    try:
-        from infer.rag_store import get_rag_store
-
-        qdrant_info = get_rag_store().health_status()
-    except Exception as rag_err:
-        qdrant_info = {"enabled": False, "connected": False, "reason": str(rag_err)}
-
     devices: dict = {"cpu_threads": os.getenv("SPEAKAI_CPU_THREADS") or None}
     try:
         import ctranslate2
@@ -1423,7 +1396,6 @@ def health_check():
         "tasks_awaiting_review": awaiting_review_tasks,
         "tasks_completed": completed_tasks,
         "tasks_error": error_tasks,
-        "qdrant": qdrant_info,
         "public_url": PUBLIC_URL,
     })
 

@@ -125,12 +125,32 @@ def build_context_prompt_for_turn(teacher_text: Optional[str]) -> Optional[str]:
     return res[0].upper() + res[1:]
 
 
+_NAME_QUESTION_RE = re.compile(
+    r"\b(?:what(?:'s| is)\s+your\s+name|your\s+name|who\s+are\s+you|what\s+should\s+i\s+call\s+you)\b",
+    re.I,
+)
+
+
+def _extract_given_name(student_name: Optional[str]) -> Optional[str]:
+    """Extract clean given name token from full Vietnamese/English name (no hardcoding)."""
+    clean = " ".join(str(student_name or "").split()).strip()
+    if not clean:
+        return None
+    parts = [p for p in re.split(r"[\s,]+", clean) if p]
+    if not parts:
+        return None
+    given = parts[-1].strip(".,!?;:\"'()")
+    return given or None
+
+
 def _resolve_preceding_question_prompt(
     teacher_sentences: Optional[List[Dict[str, Any]]],
     target_start_sec: float,
     max_lookback_sec: float = 10.0,
+    student_name: Optional[str] = None,
 ) -> Optional[str]:
-    """Find the most recent non-backchannel teacher question preceding target_start_sec."""
+    """Find the most recent non-backchannel teacher question preceding target_start_sec.
+    Adds a soft name hint ONLY when the teacher specifically asks for the student's name."""
     if not teacher_sentences:
         return None
     prec = [
@@ -140,7 +160,12 @@ def _resolve_preceding_question_prompt(
         and float(t.get("end_sec", 0.0)) >= target_start_sec - max_lookback_sec
     ]
     for t in reversed(prec):
-        prompt = build_context_prompt_for_turn(t.get("transcript", ""))
+        t_txt = str(t.get("transcript") or "").strip()
+        if student_name and _NAME_QUESTION_RE.search(t_txt) and not re.search(r"\bspell(?:ing)?\b", t_txt, re.I):
+            given = _extract_given_name(student_name)
+            if given:
+                return f"My name is {given}."
+        prompt = build_context_prompt_for_turn(t_txt)
         if prompt:
             return prompt
     return None
@@ -289,10 +314,20 @@ def check_scoring_eligibility(
     return True, "eligible"
 
 
+def _is_meaningful_transcript_edit(before: str, after: str) -> bool:
+    """Return True when human review changed lexical/phonetic words beyond casing/punctuation."""
+    norm = lambda s: re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+    b_clean = norm(before)
+    a_clean = norm(after)
+    if not b_clean or not a_clean:
+        return False
+    return b_clean != a_clean
+
+
 def _serialize_dialogue_turn(s: Dict[str, Any], role: Optional[str] = None) -> Dict[str, Any]:
     """Serialize a sentence record into a unified dialogue turn object."""
     resolved_role = role or s.get("role") or "student"
-    return {
+    out: Dict[str, Any] = {
         "index": s.get("index", 0),
         "role": resolved_role,
         "scored": bool(s.get("scored") and s.get("scores")),
@@ -306,6 +341,13 @@ def _serialize_dialogue_turn(s: Dict[str, Any], role: Optional[str] = None) -> D
         "errors": s.get("errors"),
         "words_detail": s.get("words_detail"),
     }
+    if s.get("teacher_prompt"):
+        out["teacher_prompt"] = s["teacher_prompt"]
+    if s.get("was_edited"):
+        out["was_edited"] = True
+        if s.get("asr_before"):
+            out["asr_before"] = s["asr_before"]
+    return out
 
 
 def _make_unscored_turn(
@@ -316,10 +358,12 @@ def _make_unscored_turn(
     is_vietnamese: bool = False,
     language: str = "en",
     eligibility_reason: str = "unscored",
+    asr_before: Optional[str] = None,
+    was_edited: bool = False,
 ) -> Dict[str, Any]:
     """Build a standardized unscored turn record preserving transcript and timing."""
     words_neutral = [{"word": w, "status": "neutral"} for w in transcript.split() if w.strip()]
-    return {
+    out: Dict[str, Any] = {
         "index": seg["index"],
         "start_sec": seg["start_sec"],
         "end_sec": seg["end_sec"],
@@ -335,6 +379,11 @@ def _make_unscored_turn(
         "errors": {"phonemes": [], "words": []},
         "words_detail": words_neutral,
     }
+    if was_edited:
+        out["was_edited"] = True
+        if asr_before:
+            out["asr_before"] = asr_before
+    return out
 
 
 def _build_dialogue(
@@ -677,38 +726,66 @@ class SpeakingPipeline:
         pron_scores: Dict[str, Any],
         words_detail: List[Dict[str, Any]],
         config: Optional[Dict[str, Any]] = None,
+        l2_err_ratio: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Map multi-granularity SpeechOcean762 acoustic scores (0-10 read-aloud scale) to
-        IELTS Pronunciation Band (1.0-9.0) using a continuous psychometric scale conversion
-        and normalized L2-MDD phoneme error rate. Zero hardcoded brackets or word lists."""
+        """Map multi-granularity SpeechOcean762 acoustic scores (0-10) + calibrated L2-MDD
+        phoneme error rate (T=1.2389, tau=0.60) to TRUE IELTS Pronunciation Band (1.0-9.0,
+        0.1 precision) via a general monotonic psychometric curve."""
         calibrated = dict(pron_scores)
 
-        # 1. Multi-granularity acoustic base (utterance + word + phoneme composite avoids long-clip pooling drop)
-        raw_final = pron_scores.get("final")
+        # 1. Multi-granularity acoustic composite (total + accuracy + prosodic)
+        raw_total = pron_scores.get("total")
         raw_acc = pron_scores.get("accuracy")
-        if raw_final is not None and raw_acc is not None:
-            raw_acoustic = 0.80 * float(raw_final) + 0.20 * float(raw_acc)
+        raw_pro = pron_scores.get("prosodic")
+        if raw_total is not None and raw_acc is not None and raw_pro is not None:
+            raw_acoustic = 0.50 * float(raw_total) + 0.25 * float(raw_acc) + 0.25 * float(raw_pro)
+        elif raw_total is not None and raw_acc is not None:
+            raw_acoustic = 0.70 * float(raw_total) + 0.30 * float(raw_acc)
         else:
-            raw_acoustic = float(raw_final if raw_final is not None else (raw_acc if raw_acc is not None else pron_scores.get("total", 8.15)))
+            raw_final = pron_scores.get("final")
+            raw_acoustic = float(raw_final if raw_final is not None else (raw_total if raw_total is not None else 6.8))
 
-        # Continuous piecewise-linear psychometric mapping: SpeechOcean 0-10 read-aloud -> IELTS 1-9 band scale
-        # Preserves full dynamic range [1.0..9.0] across weak and strong speakers while keeping speaker mean anchored.
+        # 2. Calibrated L2-MDD phoneme error rate (explicitly passed or inferred from words_detail)
         cfg = config or {}
-        anchor_raw = float(cfg.get("p_anchor_raw", 8.15))
-        anchor_band = float(cfg.get("p_anchor_band", 7.30))
-        slope_hi = float(cfg.get("p_slope_high", 0.65))
-        slope_lo = float(cfg.get("p_slope_low", 0.90))
-        knee_raw = 6.5
-        if raw_acoustic >= knee_raw:
-            cand_p = anchor_band + slope_hi * (raw_acoustic - anchor_raw)
-        else:
-            knee_band = anchor_band + slope_hi * (knee_raw - anchor_raw)
-            cand_p = knee_band + slope_lo * (raw_acoustic - knee_raw)
+        l2_pen_cfg = cfg.get("l2_mdd_penalty") or {}
+        l2_enabled = bool(l2_pen_cfg.get("enabled", True))
+        l2_weight = float(l2_pen_cfg.get("weight", 0.35)) if l2_enabled else 0.0
+        err_rate = 0.0
+        if l2_enabled:
+            if l2_err_ratio is not None:
+                err_rate = max(0.0, min(1.0, float(l2_err_ratio)))
+            elif words_detail:
+                tot_ph = 0
+                bad_ph = 0
+                for wd in words_detail:
+                    for ph in (wd.get("phonemes") or []):
+                        tot_ph += 1
+                        if ph.get("status") in ("bad", "warning"):
+                            bad_ph += 1
+                if tot_ph > 0:
+                    err_rate = bad_ph / float(tot_ph)
 
-        from infer.hybrid_nlp_scorer import round_to_half
-        calibrated_p = round_to_half(max(1.0, min(9.0, cand_p)))
+        eff_acoustic = raw_acoustic - l2_weight * (err_rate * 10.0)
+
+        # 3. Continuous piecewise-linear curve: A1/A2 (~5.0-6.8) -> 3.5-4.5, B1/B2 (~7.6-8.6) -> 5.5-6.8, C1/C2 (>=9.1) -> 7.5-8.8
+        anchor_eff = float(cfg.get("p_anchor_eff", 6.20))
+        anchor_band = float(cfg.get("p_anchor_band", 4.10))
+        knee_eff = float(cfg.get("p_knee_eff", 7.50))
+        slope_lo = float(cfg.get("p_slope_low", 0.40))
+        slope_hi = float(cfg.get("p_slope_high", 1.55))
+        if eff_acoustic >= knee_eff:
+            knee_band = anchor_band + slope_lo * (knee_eff - anchor_eff)
+            cand_p = knee_band + slope_hi * (eff_acoustic - knee_eff)
+        else:
+            cand_p = anchor_band + slope_lo * (eff_acoustic - anchor_eff)
+
+        from infer.hybrid_nlp_scorer import round_ielts_score
+        clamped_p = max(1.0, min(9.0, cand_p))
+        calibrated_p = round_ielts_score(clamped_p, step=0.1)
         calibrated["raw_acoustic_p"] = round(raw_acoustic, 2)
-        calibrated["p_continuous"] = round(max(1.0, min(9.0, cand_p)), 3)
+        calibrated["l2_err_ratio"] = round(err_rate, 3)
+        calibrated["eff_acoustic_p"] = round(eff_acoustic, 2)
+        calibrated["p_continuous"] = round(clamped_p, 3)
         calibrated["accuracy"] = calibrated_p
         calibrated["total"] = calibrated_p
         calibrated["pronunciation"] = calibrated_p
@@ -725,6 +802,8 @@ class SpeakingPipeline:
         duration_sec: float = 0.0,
         config: Optional[Dict[str, Any]] = None,
         teacher_prompt: Optional[str] = None,
+        pause_count: int = 0,
+        max_pause_sec: float = 0.0,
     ) -> Dict[str, float]:
         """
         Dynamically evaluates a single conversational turn across 4 IELTS pillars:
@@ -738,67 +817,51 @@ class SpeakingPipeline:
         Turn overall is unrounded arithmetic mean rounded to 1 decimal place.
         """
         from infer.hybrid_nlp_scorer import (
+            _estimate_fc_heuristic,
             analyze_gra_nlp,
             analyze_lr_nlp,
-            round_to_half,
+            compute_ielts_overall,
+            round_ielts_score,
         )
 
         acoustic_scores = acoustic_scores or {}
-        raw_flu = float(acoustic_scores.get("fluency", 7.3))
+        raw_flu = float(acoustic_scores.get("fluency", 6.8))
 
         clean_text = transcript.strip()
-        words = [w.lower().strip() for w in re.sub(r"[^\w\s']", " ", clean_text).split() if w.strip()]
-        num_words = len(words)
-        is_spelling = (
-            (all(len(w) == 1 for w in words) and num_words >= 2)
-            or bool(re.match(r"^[A-Za-z](-[A-Za-z])+\.?$", clean_text.replace(" ", "")))
+        # -------------------------------------------------------------
+        # 1. PRONUNCIATION (P) - Acoustic DL + Calibrated L2-MDD Rate
+        # -------------------------------------------------------------
+        p_val = float(acoustic_scores.get("p_continuous", acoustic_scores.get("pronunciation", acoustic_scores.get("total", acoustic_scores.get("accuracy", 4.0)))))
+        r_p = round_ielts_score(p_val)
+
+        # -------------------------------------------------------------
+        # 2. FLUENCY & COHERENCE (FC) - True-IELTS Heuristic + Acoustic Fluency & Pauses
+        # -------------------------------------------------------------
+        fc_acoustic = _estimate_fc_heuristic(
+            clean_text,
+            duration_sec=duration_sec,
+            raw_flu=raw_flu,
+            pause_count=int(pause_count or 0),
+            max_pause_sec=float(max_pause_sec or 0.0),
         )
+        r_fc = round_ielts_score(fc_acoustic)
 
         # -------------------------------------------------------------
-        # 1. PRONUNCIATION (P) - Acoustic DL + Normalized L2-MDD Rate
-        # -------------------------------------------------------------
-        p_val = float(acoustic_scores.get("pronunciation", acoustic_scores.get("total", acoustic_scores.get("accuracy", 7.0))))
-        r_p = round_to_half(p_val)
-
-        # -------------------------------------------------------------
-        # 2. FLUENCY & COHERENCE (FC) - Psychometric Acoustic Fluency + Hesitation
-        # -------------------------------------------------------------
-        wpm = (num_words / duration_sec * 60.0) if duration_sec > 0.5 else 110.0
-        has_filler = bool(re.search(r"\b(um|uh|er|erm)\b", clean_text, re.I)) or "..." in clean_text
-        has_repetition = any(words[k] == words[k+1] for k in range(len(words)-1)) if len(words) > 1 else False
-        hesitation = (has_filler or has_repetition)
-
-        # Continuous linear mapping from SpeechOcean 0-10 fluency -> IELTS 1-9 band scale
-        fc_base = 7.0 + 0.35 * (raw_flu - 7.3)
-        hesitation_pen = 0.5 if hesitation else 0.0
-        if not is_spelling and wpm < 55.0 and duration_sec > 3.0:
-            hesitation_pen = min(1.0, hesitation_pen + 0.5)
-
-        fc_acoustic = max(1.0, min(9.0, fc_base - hesitation_pen))
-        r_fc = round_to_half(fc_acoustic)
-
-        # -------------------------------------------------------------
-        # 3. LEXICAL RESOURCE (LR) - spaCy + wordfreq + NLTK
+        # 3. LEXICAL RESOURCE (LR) - Pure-Python True-IELTS Fallback
         # -------------------------------------------------------------
         lr_info = analyze_lr_nlp(clean_text)
-        r_lr = lr_info.get("lr", 7.0)
+        r_lr = lr_info.get("lr", 3.5)
 
         # -------------------------------------------------------------
-        # 4. GRAMMATICAL RANGE & ACCURACY (GRA) - spaCy + LanguageTool
+        # 4. GRAMMATICAL RANGE & ACCURACY (GRA) - Pure-Python True-IELTS Fallback
         # -------------------------------------------------------------
         gra_info = analyze_gra_nlp(clean_text)
-        r_gra = gra_info.get("gra", 7.0)
+        r_gra = gra_info.get("gra", 3.8)
 
         # -------------------------------------------------------------
-        # 5. CONVERSATIONAL PRAGMATICS (General minor clauses / greetings)
+        # OVERALL SCORE (Arithmetic mean, 1 decimal)
         # -------------------------------------------------------------
-        if clean_text.lower().rstrip(".!") in {"hello", "hi", "goodbye", "bye", "bye bye", "thank you", "thanks"}:
-            r_gra = max(r_gra, 7.0)
-
-        # -------------------------------------------------------------
-        # OVERALL SCORE (Unrounded arithmetic mean, 1 decimal)
-        # -------------------------------------------------------------
-        overall = round((r_p + r_fc + r_lr + r_gra) / 4.0, 1)
+        overall = compute_ielts_overall(r_p, r_fc, r_lr, r_gra)
 
         return {
             "score_fluency_coherence": r_fc,
@@ -832,6 +895,8 @@ class SpeakingPipeline:
         truncate: bool = False,
         apply_preprocess: bool = True,
         duration_sec: float = 0.0,
+        pause_count: int = 0,
+        max_pause_sec: float = 0.0,
     ) -> Dict[str, Any]:
         """Score a single track using both models and generate transformer feedback."""
         fb = self.enable_feedback if feedback is None else feedback
@@ -860,6 +925,7 @@ class SpeakingPipeline:
         # L2-MDD is the EXCLUSIVE authority for phoneme error detection and word error marking.
         final_errors = {"phonemes": [], "words": []}
         words_detail = []
+        l2_err_ratio: Optional[float] = None
         if self.l2_mdd is not None:
             try:
                 if self._low_vram and str(self.l2_mdd.device) == "cpu":
@@ -880,6 +946,9 @@ class SpeakingPipeline:
                         feedback_mode=feedback_mode, truncate=truncate,
                         apply_preprocess=apply_preprocess,
                     )
+                scan_res = l2_result.get("scan_result") or {}
+                if "suspicious_ratio" in scan_res:
+                    l2_err_ratio = float(scan_res["suspicious_ratio"])
                 l2_errors = l2_result.get("errors", {})
                 # Hybrid error detection:
                 # 1. Use L2-MDD if it detected phonological errors (contains rich ASHA diagnostic tips)
@@ -906,7 +975,7 @@ class SpeakingPipeline:
 
         # ── Hiệu chuẩn & Phân hóa điểm số dựa trên lỗi âm vị thực tế từ L2-MDD ──
         final_scores = self.calibrate_scores_with_phonemes(
-            pron_scores, words_detail, config=self.config.get("scorer")
+            pron_scores, words_detail, config=self.config.get("scorer"), l2_err_ratio=l2_err_ratio
         )
 
         # ── Cân chỉnh chuẩn bộ 4 điểm FC, LR, GRA, P cho từng câu ──
@@ -917,6 +986,8 @@ class SpeakingPipeline:
             errors=final_errors,
             duration_sec=duration_sec,
             config=self.config.get("scorer"),
+            pause_count=int(pause_count or 0),
+            max_pause_sec=float(max_pause_sec or 0.0),
         )
         final_scores.update({
             "score_pronunciation": ielts_turn["score_pronunciation"],
@@ -963,6 +1034,7 @@ class SpeakingPipeline:
         use_asr: bool = True,
         role: Optional[str] = None,
         teacher_sentences: Optional[List[Dict[str, Any]]] = None,
+        student_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Clip diarized segments -> Whisper ASR -> conversational turn merging."""
         t_role_start = time.perf_counter()
@@ -1013,7 +1085,9 @@ class SpeakingPipeline:
             s_prompt = default_prompt
             if teacher_sentences and is_student:
                 s_prompt = _resolve_preceding_question_prompt(
-                    teacher_sentences, float(seg.get("start_sec", 0.0))
+                    teacher_sentences,
+                    float(seg.get("start_sec", 0.0)),
+                    student_name=student_name,
                 ) or default_prompt
 
             try:
@@ -1023,6 +1097,7 @@ class SpeakingPipeline:
                     prompt=s_prompt,
                     beam_size=seg_beam,
                     temperature=seg_temp,
+                    word_timestamps=False,
                 )
                 clean_tr = meta.get("text", "").strip()
                 raw_tr = meta.get("raw_text", "").strip()
@@ -1070,6 +1145,11 @@ class SpeakingPipeline:
                 "alt_transcript": "" if is_vi else alt_tr,
                 "is_vietnamese": is_vi,
                 "language": "vi" if is_vi else detected_lang,
+                "pause_count": int(meta.get("pause_count", 0) or 0),
+                "max_pause_sec": float(meta.get("max_pause_sec", 0.0) or 0.0),
+                "total_pause_sec": float(meta.get("total_pause_sec", 0.0) or 0.0),
+                "speech_wpm": float(meta.get("speech_wpm", 0.0) or 0.0),
+                "pause_annotated": str(meta.get("pause_annotated") or ""),
             })
 
         t_asr = time.perf_counter() - t_asr_start
@@ -1247,18 +1327,17 @@ class SpeakingPipeline:
         self,
         teacher_candidates: List[Dict[str, Any]],
         student_candidates: List[Dict[str, Any]],
+        *,
+        student_name: Optional[str] = None,
     ) -> float:
-        """Run unified Teacher+Student ASR post-editing (with optional Qdrant RAG hints)."""
+        """Run unified Teacher+Student ASR post-editing."""
         t_start = time.perf_counter()
         asr_corr_cfg = self.config.get("asr_correction") or {}
         if not student_candidates or not asr_corr_cfg.get("enabled", True):
             return 0.0
 
         try:
-            corrector = AsrErrorCorrector(
-                enable_llm=True,
-                rag_config=asr_corr_cfg.get("rag") or {},
-            )
+            corrector = AsrErrorCorrector(enable_llm=True)
             if teacher_candidates:
                 timeline_entries: List[Dict[str, Any]] = []
                 for idx_t, t_sent in enumerate(teacher_candidates):
@@ -1289,7 +1368,7 @@ class SpeakingPipeline:
                 )
                 for pos, entry in enumerate(timeline_entries, start=1):
                     entry["turn_id"] = pos
-                corrected_timeline = corrector.correct_turns(timeline_entries)
+                corrected_timeline = corrector.correct_turns(timeline_entries, student_name=student_name)
                 for item in corrected_timeline:
                     new_tr = (item.get("transcript") or "").strip()
                     if not new_tr:
@@ -1315,7 +1394,7 @@ class SpeakingPipeline:
                     }
                     for idx, cand in enumerate(student_candidates, start=1)
                 ]
-                corrected = corrector.correct_turns(asr_inputs)
+                corrected = corrector.correct_turns(asr_inputs, student_name=student_name)
                 for cand, corr in zip(student_candidates, corrected):
                     new_tr = (corr.get("transcript") or "").strip()
                     if new_tr:
@@ -1370,6 +1449,10 @@ class SpeakingPipeline:
                         "index": cand["index"],
                         "transcript": tr,
                         "teacher_prompt": cand.get("teacher_prompt"),
+                        "pause_count": int(cand.get("pause_count", 0) or 0),
+                        "max_pause_sec": float(cand.get("max_pause_sec", 0.0) or 0.0),
+                        "speech_wpm": float(cand.get("speech_wpm", 0.0) or 0.0),
+                        "pause_annotated": str(cand.get("pause_annotated") or ""),
                         "scored": True,
                     })
             if eligible_for_llm:
@@ -1395,10 +1478,13 @@ class SpeakingPipeline:
             }
             tr = cand.get("transcript", "").strip()
             t_prompt = cand.get("teacher_prompt")
+            cand_was_edited = bool(cand.get("was_edited", False))
+            cand_asr_before = str(cand.get("asr_before") or "").strip() or None
 
             if self._lang_id_cfg.get("enabled", False) and cand.get("is_vietnamese", False):
                 u = _make_unscored_turn(
-                    seg_info, tr, role=role, is_vietnamese=True, language="vi", eligibility_reason="vietnamese_speech"
+                    seg_info, tr, role=role, is_vietnamese=True, language="vi", eligibility_reason="vietnamese_speech",
+                    asr_before=cand_asr_before, was_edited=cand_was_edited,
                 )
                 if t_prompt:
                     u["teacher_prompt"] = t_prompt
@@ -1406,7 +1492,10 @@ class SpeakingPipeline:
                 continue
 
             if not score:
-                u = _make_unscored_turn(seg_info, tr, role=role, eligibility_reason="role_unscored")
+                u = _make_unscored_turn(
+                    seg_info, tr, role=role, eligibility_reason="role_unscored",
+                    asr_before=cand_asr_before, was_edited=cand_was_edited,
+                )
                 if t_prompt:
                     u["teacher_prompt"] = t_prompt
                 sentences.append(u)
@@ -1414,7 +1503,10 @@ class SpeakingPipeline:
 
             is_eligible, elig_reason = check_scoring_eligibility(tr, cand.get("duration_sec", 0.0), config=elig_cfg)
             if not is_eligible:
-                u = _make_unscored_turn(seg_info, tr, role=role, eligibility_reason=elig_reason)
+                u = _make_unscored_turn(
+                    seg_info, tr, role=role, eligibility_reason=elig_reason,
+                    asr_before=cand_asr_before, was_edited=cand_was_edited,
+                )
                 if t_prompt:
                     u["teacher_prompt"] = t_prompt
                 sentences.append(u)
@@ -1425,6 +1517,8 @@ class SpeakingPipeline:
                     cand["audio"], tr, feedback=False, lang=lang,
                     feedback_mode="local", truncate=False, apply_preprocess=False,
                     duration_sec=cand.get("duration_sec", 0.0),
+                    pause_count=int(cand.get("pause_count", 0) or 0),
+                    max_pause_sec=float(cand.get("max_pause_sec", 0.0) or 0.0),
                 )
                 turn_obj: Dict[str, Any] = {
                     "index": cand["index"],
@@ -1437,15 +1531,25 @@ class SpeakingPipeline:
                     "is_vietnamese": False,
                     "language": "en",
                     "eligibility_reason": "scored",
+                    "pause_count": int(cand.get("pause_count", 0) or 0),
+                    "max_pause_sec": float(cand.get("max_pause_sec", 0.0) or 0.0),
+                    "total_pause_sec": float(cand.get("total_pause_sec", 0.0) or 0.0),
+                    "speech_wpm": float(cand.get("speech_wpm", 0.0) or 0.0),
+                    "pause_annotated": str(cand.get("pause_annotated") or ""),
                     **track,
                 }
+                if cand_was_edited:
+                    turn_obj["was_edited"] = True
+                    if cand_asr_before:
+                        turn_obj["asr_before"] = cand_asr_before
                 if t_prompt:
                     turn_obj["teacher_prompt"] = t_prompt
                 sentences.append(turn_obj)
             except Exception as assess_err:
                 print(f"[{role}] assess_track notice for turn {cand['index']} ('{tr[:40]}'): {assess_err}.")
                 u = _make_unscored_turn(
-                    seg_info, tr, role=role, eligibility_reason=f"assess_error: {str(assess_err)[:40]}"
+                    seg_info, tr, role=role, eligibility_reason=f"assess_error: {str(assess_err)[:40]}",
+                    asr_before=cand_asr_before, was_edited=cand_was_edited,
                 )
                 if t_prompt:
                     u["teacher_prompt"] = t_prompt
@@ -1549,9 +1653,10 @@ class SpeakingPipeline:
         teacher_embedding: Optional[Any] = None,
         student_embedding: Optional[Any] = None,
         score_teacher: bool = False,
+        student_name: Optional[str] = None,
         progress_callback: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Stage 1: Diarize -> clip turns -> Whisper ASR -> Merge -> LLM + Qdrant RAG post-editing."""
+        """Stage 1: Diarize -> clip turns -> Whisper ASR -> Merge -> LLM post-editing."""
         audio = Path(audio)
         base_dir = Path(diarize_output_dir or audio.parent / f"{audio.stem}_split")
 
@@ -1615,12 +1720,15 @@ class SpeakingPipeline:
             use_asr=use_asr,
             role="student",
             teacher_sentences=teacher_cands,
+            student_name=student_name,
         )
         student_cands = student_prep["candidates"]
 
         if progress_callback:
-            progress_callback("Đang hiệu đính transcript với ngữ cảnh hội thoại & Qdrant RAG...")
-        t_asr_corr = self._apply_conversation_asr_correction(teacher_cands, student_cands)
+            progress_callback("Đang hiệu đính transcript với ngữ cảnh hội thoại...")
+        t_asr_corr = self._apply_conversation_asr_correction(
+            teacher_cands, student_cands, student_name=student_name
+        )
 
         _attach_teacher_prompts(student_cands, teacher_cands)
 
@@ -1638,6 +1746,11 @@ class SpeakingPipeline:
                 "teacher_prompt": None,
                 "is_vietnamese": bool(cand.get("is_vietnamese", False)),
                 "language": str(cand.get("language") or "en"),
+                "pause_count": int(cand.get("pause_count", 0) or 0),
+                "max_pause_sec": float(cand.get("max_pause_sec", 0.0) or 0.0),
+                "total_pause_sec": float(cand.get("total_pause_sec", 0.0) or 0.0),
+                "speech_wpm": float(cand.get("speech_wpm", 0.0) or 0.0),
+                "pause_annotated": str(cand.get("pause_annotated") or ""),
             })
         for cand in student_cands:
             review_turns.append({
@@ -1652,6 +1765,11 @@ class SpeakingPipeline:
                 "teacher_prompt": cand.get("teacher_prompt"),
                 "is_vietnamese": bool(cand.get("is_vietnamese", False)),
                 "language": str(cand.get("language") or "en"),
+                "pause_count": int(cand.get("pause_count", 0) or 0),
+                "max_pause_sec": float(cand.get("max_pause_sec", 0.0) or 0.0),
+                "total_pause_sec": float(cand.get("total_pause_sec", 0.0) or 0.0),
+                "speech_wpm": float(cand.get("speech_wpm", 0.0) or 0.0),
+                "pause_annotated": str(cand.get("pause_annotated") or ""),
             })
 
         review_turns.sort(key=lambda x: (float(x["start_sec"]), 0 if x["role"] == "teacher" else 1))
@@ -1716,7 +1834,8 @@ class SpeakingPipeline:
             role_raw = str(c_item.get("role") or orig.get("role") or "student").strip().lower()
             role = "teacher" if role_raw in ("t", "teacher", "interviewer", "examiner") else "student"
 
-            was_edited = txt != str(orig.get("transcript") or "").strip()
+            orig_text = " ".join(str(orig.get("transcript") or "").strip().split())
+            was_edited = _is_meaningful_transcript_edit(orig_text, txt)
             cand = {
                 "index": int(orig.get("index", 0)),
                 "start_sec": float(orig.get("start_sec", 0.0)),
@@ -1724,9 +1843,16 @@ class SpeakingPipeline:
                 "duration_sec": float(orig.get("duration_sec", 0.0)),
                 "audio": orig.get("audio"),
                 "raw_transcript": orig.get("raw_transcript", txt),
+                "asr_before": orig_text or txt,
+                "was_edited": was_edited,
                 "transcript": txt,
                 "is_vietnamese": False if was_edited else bool(orig.get("is_vietnamese", False)),
                 "language": "en" if was_edited else str(orig.get("language") or "en"),
+                "pause_count": int(orig.get("pause_count", 0) or 0),
+                "max_pause_sec": float(orig.get("max_pause_sec", 0.0) or 0.0),
+                "total_pause_sec": float(orig.get("total_pause_sec", 0.0) or 0.0),
+                "speech_wpm": float(orig.get("speech_wpm", 0.0) or 0.0),
+                "pause_annotated": str(orig.get("pause_annotated") or ""),
             }
             if role == "teacher":
                 teacher_candidates.append(cand)
@@ -1792,6 +1918,7 @@ class SpeakingPipeline:
 
         return {
             "mode": "teacher_student",
+            "transcript_reviewed": True,
             "duration_sec": prepared.get("duration_sec", 0.0),
             "teacher": teacher,
             "student": student,
@@ -1811,6 +1938,7 @@ class SpeakingPipeline:
         teacher_embedding: Optional[Any] = None,
         student_embedding: Optional[Any] = None,
         score_teacher: bool = False,
+        student_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Diarize A/B → split each track by silence → score every sentence."""
         t_conv_start = time.perf_counter()
@@ -1826,6 +1954,7 @@ class SpeakingPipeline:
             teacher_embedding=teacher_embedding,
             student_embedding=student_embedding,
             score_teacher=score_teacher,
+            student_name=student_name,
         )
         if prepared.get("has_refs"):
             res = self.score_confirmed_conversation(
@@ -2004,7 +2133,10 @@ class SpeakingPipeline:
             for seg in segments:
                 try:
                     meta = transcribe_audio_with_meta(
-                        seg["path"], asr_config=self._asr_cfg, prompt=practice_prompt
+                        seg["path"],
+                        asr_config=self._asr_cfg,
+                        prompt=practice_prompt,
+                        word_timestamps=False,
                     )
                     clean_tr = meta.get("text", "").strip()
                     raw_tr = meta.get("raw_text", "").strip()
@@ -2050,6 +2182,11 @@ class SpeakingPipeline:
                     "alt_transcript": "" if is_vi else alt_tr,
                     "is_vietnamese": is_vi,
                     "language": "vi" if is_vi else detected_lang,
+                    "pause_count": int(meta.get("pause_count", 0) or 0),
+                    "max_pause_sec": float(meta.get("max_pause_sec", 0.0) or 0.0),
+                    "total_pause_sec": float(meta.get("total_pause_sec", 0.0) or 0.0),
+                    "speech_wpm": float(meta.get("speech_wpm", 0.0) or 0.0),
+                    "pause_annotated": str(meta.get("pause_annotated") or ""),
                 })
         t_asr = time.perf_counter() - t_asr_start
         if use_asr and not candidates:

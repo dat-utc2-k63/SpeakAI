@@ -285,7 +285,7 @@ export function TeacherAssessView({
   const studentEmb = useMemo(() => parseVoiceEmbeddings(selectedStudent), [selectedStudent]);
 
   const finalizeScoredResult = useCallback(
-    async (gpuResult: AssessmentResultJson, ragSavedCount = 0) => {
+    async (gpuResult: AssessmentResultJson) => {
       if (!selectedStudent) return;
       setStepLabel('Đang tổng hợp điểm số và nhận xét chi tiết cho Học viên...');
       const turns: DialogueTurn[] = gpuResult.dialogue?.turns || gpuResult.turns || [];
@@ -306,14 +306,7 @@ export function TeacherAssessView({
       setAnalysisResult(gpuResult);
       setAiEval(evalRes);
       setCustomTitle(`Hội thoại 1-1 · ${selectedStudent.full_name}`);
-      if (ragSavedCount > 0) {
-        showToast(
-          `Chấm điểm hoàn tất! Đã lưu ${ragSavedCount} đoạn transcript đã sửa vào Qdrant RAG.`,
-          'success',
-        );
-      } else {
-        showToast('Phân tích hội thoại & chấm điểm hoàn tất! Nhấn "Lưu vào Lịch sử" nếu muốn lưu.', 'success');
-      }
+      showToast('Phân tích hội thoại & chấm điểm hoàn tất! Nhấn "Lưu vào Lịch sử" để lưu kết quả & dữ liệu fine-tune.', 'success');
     },
     [audioFile, gpuUrl, selectedStudent, showToast],
   );
@@ -334,7 +327,6 @@ export function TeacherAssessView({
             step?: string;
             result?: AssessmentResultJson;
             review_turns?: ReviewTurn[];
-            rag_saved_count?: number;
             error?: string;
           };
         };
@@ -353,7 +345,6 @@ export function TeacherAssessView({
           return {
             kind: 'completed' as const,
             result: task.result,
-            ragSavedCount: Number(task.rag_saved_count || 0),
           };
         }
         if (task.status === 'error') {
@@ -402,6 +393,9 @@ export function TeacherAssessView({
       formData.append('student_embeddings_json', JSON.stringify(studentEmb));
       formData.append('score_teacher', scoreTeacher ? 'true' : 'false');
       formData.append('require_review', requireReview ? 'true' : 'false');
+      if (selectedStudent.full_name?.trim()) {
+        formData.append('student_name', selectedStudent.full_name.trim());
+      }
 
       const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
       const userRole = currentUser?.role || 'teacher';
@@ -448,7 +442,7 @@ export function TeacherAssessView({
         return;
       }
 
-      await finalizeScoredResult(pollOutcome.result, pollOutcome.ragSavedCount);
+      await finalizeScoredResult(pollOutcome.result);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Lỗi chấm hội thoại', 'danger');
     } finally {
@@ -484,7 +478,7 @@ export function TeacherAssessView({
 
     setConfirmingReview(true);
     setProcessing(true);
-    setStepLabel('Đang lưu các đoạn transcript đã sửa vào RAG và bắt đầu chấm điểm...');
+    setStepLabel('Đang xác nhận transcript đã duyệt và bắt đầu chấm điểm...');
 
     try {
       const confirmRes = await fetch(`${cleanApi}/assess_confirm/${currentTaskId}`, {
@@ -505,7 +499,6 @@ export function TeacherAssessView({
 
       const confirmJson = (await confirmRes.json().catch(() => ({}))) as {
         success?: boolean;
-        rag_saved_count?: number;
         error?: string;
         detail?: string;
       };
@@ -513,17 +506,13 @@ export function TeacherAssessView({
         throw new Error(confirmJson.error || confirmJson.detail || 'Không thể xác nhận transcript để chấm điểm.');
       }
 
-      const ragSavedInitial = Number(confirmJson.rag_saved_count || 0);
       setReviewTaskId(null);
       setReviewTurns([]);
       setOriginalReviewMap({});
 
       const pollOutcome = await pollAssessmentUntilPauseOrDone(currentTaskId, cleanApi, userRole);
       if (pollOutcome.kind === 'completed') {
-        await finalizeScoredResult(
-          pollOutcome.result,
-          Math.max(ragSavedInitial, pollOutcome.ragSavedCount),
-        );
+        await finalizeScoredResult(pollOutcome.result);
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Lỗi xác nhận transcript', 'danger');
@@ -927,7 +916,7 @@ export function TeacherAssessView({
                   className="h-4 w-4 rounded accent-blue-600"
                 />
                 <span>
-                  Duyệt &amp; sửa transcript trước khi chấm điểm (lượt đã sửa sẽ được lưu vào Qdrant RAG)
+                  Duyệt &amp; sửa transcript trước khi chấm điểm (khi bấm Lưu kết quả sẽ lưu kèm audio để fine-tune ASR)
                 </span>
               </label>
 
@@ -973,7 +962,7 @@ export function TeacherAssessView({
                     </span>
                     {reviewStats.editedCount > 0 && (
                       <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
-                        {reviewStats.editedCount} lượt đã sửa (sẽ lưu Qdrant RAG)
+                        {reviewStats.editedCount} lượt đã sửa
                       </span>
                     )}
                     {reviewStats.deletedCount > 0 && (
@@ -983,7 +972,7 @@ export function TeacherAssessView({
                     )}
                   </div>
                   <p className="text-xs text-slate-500">
-                    Nghe lại từng đoạn âm thanh, chỉnh sửa nội dung sai sót, đổi vai Giáo viên/Học viên hoặc xóa lượt nhiễu. Các đoạn được sửa nội dung sẽ tự động nạp vào bộ nhớ Vector Qdrant để cải thiện các lần nhận diện sau.
+                    Nghe lại từng đoạn âm thanh, chỉnh sửa nội dung sai sót, đổi vai Giáo viên/Học viên hoặc xóa lượt nhiễu. Khi bạn bấm &quot;Lưu vào Lịch sử&quot;, toàn bộ đoạn audio và transcript sau duyệt sẽ tự động sẵn sàng cho Admin tải về fine-tune Whisper.
                   </p>
                 </div>
               </div>
@@ -1036,7 +1025,7 @@ export function TeacherAssessView({
 
                           {textModified && !turn.deleted && (
                             <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
-                              Đã sửa · RAG
+                              Đã sửa
                             </span>
                           )}
                           {roleModified && !turn.deleted && (

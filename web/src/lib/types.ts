@@ -161,6 +161,11 @@ export interface DialogueTurn {
     phonemes?: PhonemeErrorItem[];
   };
   words_detail?: WordDetailItem[];
+  pause_count?: number;
+  max_pause_sec?: number;
+  total_pause_sec?: number;
+  speech_wpm?: number;
+  pause_annotated?: string;
 }
 
 export interface ReviewTurn {

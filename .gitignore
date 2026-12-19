@@ -83,3 +83,6 @@ scratch/
 backups/
 test-audio/
 tests/cache/
+whisper_data/
+docs/
+kaggle training/

@@ -153,7 +153,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
 
         turns = [{"index": 1, "teacher_prompt": "What's your name?", "transcript": "My name is Du."}]
         with patch("infer.asr_error_correction.post_llm_chat_completion") as mock_post:
-            mock_post.return_value = ('{"scores":[{"i":1,"scorable":true,"fc":7.0,"lr":7.0,"gra":8.0}]}', 200, None)
+            mock_post.return_value = ('{"scores":[{"i":1,"scorable":true,"fc":4.3,"lr":3.4,"gra":4.1}]}', 200, None)
             scores = call_single_llm_assessment(
                 turns,
                 endpoint="https://api.deepseek.com/chat/completions",
@@ -161,25 +161,27 @@ class DeepSeekMigrationTests(unittest.TestCase):
                 api_key="sk-test",
             )
 
-        self.assertEqual(scores, {1: {"scorable": True, "fc": 7.0, "lr": 7.0, "gra": 8.0}})
+        self.assertEqual(scores, {1: {"scorable": True, "fc": 4.3, "lr": 3.4, "gra": 4.1}})
         _, kwargs = mock_post.call_args
         self.assertEqual(kwargs["response_format"], {"type": "json_object"})
         self.assertEqual(kwargs["thinking_type"], "disabled")
         self.assertEqual(kwargs["temperature"], 0.0)
 
-        # Verify scorable=False excludes phatic turns from scores and spk_p_mean
+        # Verify scorable=False excludes phatic turns from scores and spk_p_mean, and keeps 0.1 precision
         mixed_turns = [
-            {"index": 1, "transcript": "My name is Vinh.", "scored": True, "scores": {"p_continuous": 7.0, "fc_acoustic": 7.0}},
-            {"index": 2, "transcript": "Six people.", "scored": True, "scores": {"p_continuous": 6.0, "fc_acoustic": 6.0}},
-            {"index": 3, "transcript": "Thank you.", "scored": True, "scores": {"p_continuous": 9.0, "fc_acoustic": 9.0}},
+            {"index": 1, "transcript": "My name is Vinh.", "scored": True, "scores": {"p_continuous": 4.1, "fc_acoustic": 4.2}},
+            {"index": 2, "transcript": "Six people.", "scored": True, "scores": {"p_continuous": 3.8, "fc_acoustic": 3.6}},
+            {"index": 3, "transcript": "Thank you.", "scored": True, "scores": {"p_continuous": 8.0, "fc_acoustic": 8.0}},
         ]
         precomputed = {
-            1: {"scorable": True, "fc": 7.0, "lr": 7.0, "gra": 8.0},
-            2: {"scorable": True, "fc": 6.0, "lr": 7.0, "gra": 6.0},
+            1: {"scorable": True, "fc": 4.3, "lr": 3.4, "gra": 4.1},
+            2: {"scorable": True, "fc": 3.4, "lr": 3.1, "gra": 3.0},
             3: {"scorable": False, "skip_reason": "phatic_closing"},
         }
         out = evaluate_conversation_linguistics(mixed_turns, precomputed_llm_results=precomputed)
         self.assertTrue(out[0]["scored"])
+        self.assertEqual(out[0]["scores"]["gra"], 4.1)
+        self.assertEqual(out[0]["scores"]["lr"], 3.4)
         self.assertTrue(out[1]["scored"])
         self.assertFalse(out[2]["scored"])
         self.assertIsNone(out[2]["scores"])
@@ -189,25 +191,26 @@ class DeepSeekMigrationTests(unittest.TestCase):
         from infer.hybrid_nlp_scorer import analyze_gra_nlp
 
         res = analyze_gra_nlp("My favorite drinks is orange juice.")
-        self.assertTrue(res["has_severe_structural_err"])
-        self.assertLessEqual(res["gra"], 6.5)
+        self.assertLessEqual(res["gra"], 4.5)
 
         res_uk = analyze_gra_nlp("My favourite is soda.")
-        self.assertTrue(res_uk["has_severe_structural_err"])
-        self.assertLessEqual(res_uk["gra"], 6.5)
+        self.assertGreaterEqual(res_uk["error_count"], 1)
+        self.assertLessEqual(res_uk["gra"], 4.0)
 
     def test_ground_truth_json_and_assets(self):
-        gt_path = REPO_ROOT / "tests" / "ground_truth_speaking.json"
+        gt_path = REPO_ROOT / "tests" / "ielts_speaking_evaluation_summary.json"
         data = json.loads(gt_path.read_text(encoding="utf-8"))
         self.assertEqual(len(data["students"]), 5)
-        self.assertTrue((REPO_ROOT / data["teacher_voice"]).is_file())
         total_turns = 0
         for st in data["students"]:
-            self.assertTrue((REPO_ROOT / st["dialogue_audio"]).is_file())
-            self.assertTrue((REPO_ROOT / st["student_voice"]).is_file())
-            self.assertTrue((REPO_ROOT / st["source_doc"]).is_file())
-            total_turns += len(st["turns"])
-        self.assertEqual(total_turns, 60)
+            audio_p = REPO_ROOT / "test-audio" / "data_AI_Speaking" / "audio_2_nguoi" / st["audio_file"]
+            self.assertTrue(audio_p.is_file(), msg=f"Missing audio: {audio_p}")
+            cs = st["criteria_scores"]
+            for k in ("FC", "LR", "GRA", "PR"):
+                self.assertIn(k, cs)
+                self.assertTrue(1.0 <= float(cs[k]) <= 9.0)
+            total_turns += len(st["sentence_evaluations"])
+        self.assertEqual(total_turns, 56)
 
     def test_preload_linux_cuda_libs_safe_on_current_os(self):
         from infer.transcribe import _preload_linux_cuda_libs
@@ -274,11 +277,12 @@ class DeepSeekMigrationTests(unittest.TestCase):
             inst._transcribe_params = frozenset({"language", "task", "beam_size"})
 
         with patch.object(inst, "_fallback_to_cpu", side_effect=_fake_fallback) as mock_fb:
-            text, used_lang, alt_text, avg_lp = inst._run_ct2_transcribe(
+            text, used_lang, alt_text, avg_lp, raw_words = inst._run_ct2_transcribe(
                 np.zeros(1600, dtype=np.float32),
                 language="en",
                 prompt="Teacher says hi.",
             )
+        self.assertEqual(raw_words, [])
 
         self.assertEqual(text, "Hello world.")
         self.assertEqual(used_lang, "en")
@@ -562,7 +566,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
             self.assertAlmostEqual(clips[0]["duration_sec"], 0.4, places=2)
 
         cfg = yaml.safe_load((REPO_ROOT / "configs" / "pronunciation.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(cfg["asr"]["model_name"], "large-v3-turbo")
+        self.assertEqual(cfg["asr"]["model_name"], "transformer_models/whisper-large-v3-turbo-vi-ct2")
         self.assertEqual(cfg["asr"]["beam_size"], 5)
         self.assertEqual(cfg["asr"]["teacher_beam_size"], 2)
         self.assertEqual(cfg["asr"]["temperature"], [0.0, 0.2])
@@ -572,6 +576,133 @@ class DeepSeekMigrationTests(unittest.TestCase):
         self.assertAlmostEqual(cfg["diarization"]["boundary_window_sec"], 0.75)
         self.assertAlmostEqual(cfg["diarization"]["switch_penalty_continuous"], 1.45)
         self.assertAlmostEqual(cfg["diarization"]["switch_penalty_pause"], 0.55)
+        self.assertTrue(cfg["multitask"]["use_canon_conditioning"])
+        self.assertAlmostEqual(cfg["l2_mdd"]["temperature"], 1.2389, places=4)
+        self.assertAlmostEqual(cfg["l2_mdd"]["sensitivity_threshold"], 0.60, places=2)
+        self.assertAlmostEqual(cfg["nlp_scoring"]["rounding_step"], 0.1, places=2)
+
+    def test_simplified_dependencies_and_student_name_prompt_guard(self):
+        from infer.pipeline import _extract_given_name, _resolve_preceding_question_prompt
+        from infer.asr_error_correction import AsrErrorCorrector
+
+        req = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+        for removed in ("spacy", "wordfreq", "language-tool-python"):
+            self.assertNotIn(removed, req)
+        setup_sh = (REPO_ROOT / "scripts" / "setup_ubuntu.sh").read_text(encoding="utf-8").lower()
+        self.assertNotIn("openjdk-17-jre-headless", setup_sh)
+        self.assertNotIn("en_core_web_sm", setup_sh)
+        self.assertNotIn("language_tool_python", setup_sh)
+
+        self.assertEqual(_extract_given_name("Nguyễn Minh Đức"), "Đức")
+        self.assertEqual(_extract_given_name("Công Vinh"), "Vinh")
+        t_sents = [
+            {"start_sec": 0.0, "end_sec": 1.5, "transcript": "Hi, what's your name?"},
+            {"start_sec": 4.0, "end_sec": 5.5, "transcript": "What color do you like?"},
+        ]
+        # Name hint appears ONLY on name-introduction turn
+        self.assertEqual(
+            _resolve_preceding_question_prompt(t_sents, 1.8, student_name="Nguyễn Minh Đức"),
+            "My name is Đức.",
+        )
+        self.assertEqual(
+            _resolve_preceding_question_prompt(t_sents, 5.8, student_name="Nguyễn Minh Đức"),
+            "What color do you like?",
+        )
+
+        captured = {}
+        def fake_post(endpoint, api_key, model, messages, **kwargs):
+            captured["sys"] = messages[0]["content"]
+            return ('{"corrections":[]}', 200, None)
+
+        corrector = AsrErrorCorrector(api_key="sk-test", enable_llm=True)
+        with patch("infer.asr_error_correction.post_llm_chat_completion", side_effect=fake_post):
+            corrector.correct_turns(
+                [{"turn_id": 1, "role": "T", "transcript": "What's your name?"},
+                 {"turn_id": 2, "role": "S", "transcript": "My name is Sophia."}],
+                student_name="Nguyễn Thị Trúc Anh",
+            )
+        self.assertIn("Nguyễn Thị Trúc Anh", captured["sys"])
+        self.assertIn("NEVER overwrite", captured["sys"])
+
+    def test_extract_pause_metrics_direct_and_absorbed_silence(self):
+        import numpy as np
+        from infer.transcribe import extract_pause_metrics, WHISPER_SR
+
+        # 1. Direct gap >= 0.65s between 'because' (end 1.2s) and "it's" (start 2.6s)
+        words_direct = [
+            {"word": "I", "start": 0.0, "end": 0.3},
+            {"word": "like", "start": 0.3, "end": 0.7},
+            {"word": "because", "start": 0.7, "end": 1.2},
+            {"word": "it's", "start": 2.6, "end": 3.0},
+            {"word": "cute", "start": 3.0, "end": 3.5},
+        ]
+        m1 = extract_pause_metrics(words_direct, wav_np=None)
+        self.assertEqual(m1["pause_count"], 1)
+        self.assertAlmostEqual(m1["max_pause_sec"], 1.4, places=2)
+        self.assertIn("[pause 1.4s]", m1["pause_annotated"])
+
+        # 2. Silence absorbed inside elongated word span (Sophia pattern: 1.4s silent prefix + 0.4s speech)
+        sr = WHISPER_SR
+        wav = np.zeros(int(4.0 * sr), dtype=np.float32)
+        t_sp = np.linspace(0, 0.4, int(0.4 * sr), endpoint=False, dtype=np.float32)
+        tone = (0.4 * np.sin(2.0 * np.pi * 220.0 * t_sp)).astype(np.float32)
+        wav[int(0.0 * sr):int(0.4 * sr)] = tone
+        wav[int(1.8 * sr):int(2.2 * sr)] = tone  # silent from 0.4s -> 1.8s (1.4s pause inside 'cute')
+        words_abs = [
+            {"word": "because", "start": 0.0, "end": 0.4},
+            {"word": "cute", "start": 0.4, "end": 2.2},
+        ]
+        m2 = extract_pause_metrics(words_abs, wav_np=wav, sr=sr)
+        self.assertEqual(m2["pause_count"], 1)
+        self.assertGreaterEqual(m2["max_pause_sec"], 1.2)
+        self.assertIn("[pause", m2["pause_annotated"])
+
+        # 3. Fast waveform RMS pause detector ignores leading/trailing silence and catches internal 1.2s pause
+        from infer.transcribe import extract_waveform_pause_metrics
+        wav3 = np.zeros(int(5.0 * sr), dtype=np.float32)
+        tone_06 = (0.4 * np.sin(2.0 * np.pi * 220.0 * np.linspace(0, 0.6, int(0.6 * sr), endpoint=False, dtype=np.float32))).astype(np.float32)
+        wav3[int(0.8 * sr):int(1.4 * sr)] = tone_06   # leading silence 0.8s (ignored)
+        wav3[int(2.6 * sr):int(3.2 * sr)] = tone_06   # internal pause 1.2s (detected), trailing silence 1.8s (ignored)
+        m3 = extract_waveform_pause_metrics(wav3, text="I like cats because it is cute", sr=sr)
+        self.assertEqual(m3["pause_count"], 1)
+        self.assertAlmostEqual(m3["max_pause_sec"], 1.2, delta=0.1)
+        self.assertGreater(m3["speech_wpm"], 0.0)
+        self.assertEqual(m3["pause_annotated"], "")
+
+    def test_l2_mdd_strict_calibrated_threshold_gate(self):
+        import torch
+        from types import SimpleNamespace
+        from models.l2_mdd_model import L2MDDModel
+
+        m = L2MDDModel.__new__(L2MDDModel)
+        torch.nn.Module.__init__(m)
+        m.ctc_aligner = SimpleNamespace(
+            phoneme_vocab=["<pad>", "<unk>", "|", "F", "EY1", "V", "ER0", "IH0", "T", "DH", "D"],
+            phonemes_to_ids=lambda phs: torch.tensor([3 if p == "F" else 9 if p == "DH" else 10 if p == "D" else 4 for p in phs]),
+        )
+        # Phoneme 0 ('F'): low err_prob (~0.25 < 0.60) MUST NOT be flagged even with huge CTC margin!
+        # Phoneme 1 ('DH'): high calibrated err_prob (~0.82 >= 0.60) MUST be flagged with diagnosed 'D'
+        mdd_logits = torch.tensor([
+            [2.0, 0.2, 0.0, 0.0],   # T=1.2389 -> p_correct ~ 0.67, err_prob ~ 0.33 < 0.60
+            [-1.0, 1.8, -1.0, -1.0], # T=1.2389 -> p_sub ~ 0.80, err_prob ~ 0.90 >= 0.60
+        ])
+        ctc_logits = torch.full((4, 11), -5.0)
+        ctc_logits[:2, 4] = 5.0   # strong wrong candidate for phoneme 0
+        ctc_logits[2:4, 10] = 6.0 # 'D' candidate for phoneme 1 ('DH')
+        spans = [
+            SimpleNamespace(start_frame=0, end_frame=1),
+            SimpleNamespace(start_frame=2, end_frame=3),
+        ]
+        m.forward_utterance = lambda *a, **kw: (mdd_logits, ctc_logits, spans)
+        res = m.scan_phonemes(
+            torch.zeros(1, 1600), torch.tensor([1600]),
+            ["F", "DH"], ["test"], [(0, 2)],
+            sensitivity_threshold=0.60, temperature=1.2389,
+        )
+        self.assertEqual(res["num_suspicious"], 1)
+        self.assertEqual(res["suspicious_phonemes"][0]["target_phone"], "DH")
+        self.assertEqual(res["suspicious_phonemes"][0]["actual_phone"], "D")
+        self.assertLess(res["suspicious_phonemes"][0]["error_probability"], 0.95)
 
     def test_verify_short_sandwiched_turns_filters_false_flip_and_keeps_real_turn(self):
         import numpy as np

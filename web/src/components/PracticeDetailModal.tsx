@@ -18,6 +18,7 @@ import {
   PencilLine,
   Volume2,
 } from 'lucide-react';
+import { WordPronunciationHighlight } from './AiFeedbackBlocks';
 import { Modal } from './ui/Modal';
 import { IeltsCriteriaList, ScoreRingGauge, SkillRadarChart } from './ui/AnalyticsCharts';
 import { calculateBandScore, fetchSessionDetail, submitTeacherReview } from '@/lib/practice';
@@ -390,13 +391,16 @@ export function PracticeDetailModal({
                     </div>
                   </div>
 
-                  {a.transcript && (
+                  {(a.transcript || a.result_json?.dialogue?.turns?.length) && (
                     <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-3">
-                      <div className="mb-1 flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+                      <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-500">
                         <MessageSquareQuote className="h-3.5 w-3.5 text-blue-600" />
-                        Nội dung bạn đã nói:
+                        Nội dung bạn đã nói (nhấn màu theo độ chuẩn âm vị):
                       </div>
-                      <p className="text-sm italic text-slate-800">&ldquo;{a.transcript}&rdquo;</p>
+                      <WordPronunciationHighlight
+                        resultJson={a.result_json}
+                        fallbackTranscript={a.transcript || ''}
+                      />
                     </div>
                   )}
 

@@ -1,16 +1,13 @@
 """
-Hybrid NLP & LLM Evaluator for IELTS Speaking criteria:
-- GRA (Grammatical Range & Accuracy):
-    1. LanguageTool: Grammar Error Detection (missing articles, agreement, verb form/tense)
-    2. spaCy: Grammar Structure Analysis (subordinate clauses, coordination, syntax tree depth, sentence completeness)
-    3. LLM: Contextual Evaluation & Band Assessment (called exactly ONCE for whole conversation)
-    4. Custom Scoring: Calibration & Band Prediction (rounded to 0.5 step)
-- LR (Lexical Resource):
-    1. spaCy: Lemmatization & POS filtering (content words vs function words)
-    2. wordfreq: Zipf scale lexical frequency (rare words < 3.5 -> C1/C2, intermediate 3.5-4.5 -> B1/B2)
-    3. NLTK: Lexical diversity (TTR) & syllable complexity
-    4. LLM: Contextual Evaluation & Band Assessment
-    5. Custom Scoring: Calibration & Band Prediction (rounded to 0.5 step)
+Simplified True-IELTS Speaking Evaluator for FC, LR, and GRA (1.0-9.0, 0.1 precision).
+
+Architecture (post-simplification — zero LanguageTool / Java 17 / spaCy / wordfreq):
+- Primary: ONE unified DeepSeek Flash examiner call assessing scorability (substantive
+  vs phatic/noise) plus true official IELTS Speaking band scores (FC, LR, GRA) at
+  conversation & per-turn granularity.
+- Offline fallback: lightweight pure-Python linguistic heuristic (turn length, lexical
+  diversity, hesitation/repetition, subordinate clauses, basic grammar indicators)
+  calibrated to the SAME true-IELTS 1.0-9.0 scale.
 """
 
 from __future__ import annotations
@@ -29,280 +26,223 @@ from env_config import (
 )
 
 # -------------------------------------------------------------
-# IELTS Rounding Standard: increments of 0.5
+# IELTS Score Rounding: 1-decimal precision (configurable step)
 # -------------------------------------------------------------
+def round_ielts_score(
+    score: float,
+    step: float = 0.1,
+    min_val: float = 1.0,
+    max_val: float = 9.0,
+) -> float:
+    """Round an IELTS band score to `step` (default 0.1 precision) within [min_val, max_val]."""
+    clamped = max(min_val, min(max_val, float(score)))
+    if step <= 0 or abs(step - 0.1) < 1e-6:
+        return round(clamped, 1)
+    return round(round(clamped / step) * step, 1)
+
+
 def round_to_half(score: float, min_val: float = 1.0, max_val: float = 9.0) -> float:
-    """Rounds a score to the nearest 0.5 band according to standard IELTS convention."""
-    clamped = max(min_val, min(max_val, score))
-    return round(clamped * 2.0) / 2.0
+    """Legacy export alias kept for compatibility — now rounds to 0.1 precision."""
+    return round_ielts_score(score, step=0.1, min_val=min_val, max_val=max_val)
+
+
+def compute_ielts_overall(p: float, fc: float, lr: float, gra: float) -> float:
+    """Arithmetic mean of the 4 IELTS Speaking criteria, 1-decimal precision."""
+    return round_ielts_score((float(p) + float(fc) + float(lr) + float(gra)) / 4.0, step=0.1)
+
+
+# Common English function words for pure-Python content-word ratio
+_STOPWORDS = frozenset({
+    "a", "an", "the", "is", "am", "are", "was", "were", "be", "been", "being",
+    "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them",
+    "my", "your", "his", "its", "our", "their", "this", "that", "these", "those",
+    "in", "on", "at", "to", "for", "of", "with", "by", "from", "about", "as",
+    "and", "or", "but", "so", "do", "does", "did", "have", "has", "had",
+    "uh", "um", "er", "erm", "oh", "ah", "hmm",
+})
+
+_CONNECTIVES = frozenset({
+    "because", "since", "although", "though", "if", "when", "while", "before",
+    "after", "which", "where", "who", "that", "than", "however", "also", "then",
+})
+
+_PLURAL_CARDINALS = frozenset({
+    "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+    "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty",
+})
+
+
+def _tokenize_words(text: str) -> List[str]:
+    return [w.lower().strip() for w in re.sub(r"[^\w\s']", " ", text or "").split() if w.strip()]
+
+
+def _is_spelling_turn(text: str) -> bool:
+    clean = (text or "").strip()
+    words = _tokenize_words(clean)
+    if not words:
+        return False
+    if all(len(w) == 1 for w in words) and len(words) >= 2:
+        return True
+    compact = re.sub(r"\s+", "", clean)
+    return bool(re.match(r"^[A-Za-z](?:-[A-Za-z])+\.?$", compact))
 
 
 # -------------------------------------------------------------
-# Singletons for spaCy & LanguageTool
-# -------------------------------------------------------------
-_SPACY_NLP = None
-_LT_TOOL = None
-
-
-def get_spacy_nlp():
-    global _SPACY_NLP
-    if _SPACY_NLP is None:
-        try:
-            import spacy
-            _SPACY_NLP = spacy.load("en_core_web_sm")
-        except Exception:
-            try:
-                import spacy
-                _SPACY_NLP = spacy.blank("en")
-            except Exception:
-                _SPACY_NLP = False
-    return _SPACY_NLP if _SPACY_NLP is not False else None
-
-
-def get_language_tool():
-    global _LT_TOOL
-    if _LT_TOOL is None:
-        try:
-            import language_tool_python
-            _LT_TOOL = language_tool_python.LanguageTool("en-US")
-        except Exception as exc:
-            print(f"[LanguageTool] Init notice: {exc}")
-            _LT_TOOL = False
-    return _LT_TOOL if _LT_TOOL is not False else None
-
-
-# -------------------------------------------------------------
-# 1. GRA Analysis (LanguageTool + spaCy)
+# 1. Lightweight Pure-Python Offline Fallback (True IELTS 1-9)
 # -------------------------------------------------------------
 def analyze_gra_nlp(text: str, nlp=None, lt=None) -> Dict[str, Any]:
-    """Analyzes grammar errors via LanguageTool and syntactic structure via spaCy."""
-    clean_text = text.strip()
-    words = [w.lower().strip() for w in re.sub(r"[^\w\s']", " ", clean_text).split() if w.strip()]
-    num_words = len(words)
-
-    # 1. spaCy Syntactic Analysis
-    nlp = nlp or get_spacy_nlp()
-    num_subordinate = 0
-    num_coord = 0
-    is_complete_clause = False
-    has_subject = False
-    has_finite_verb = False
-
-    is_spelling = (
-        (all(len(w) == 1 for w in words) and num_words >= 2)
-        or bool(re.match(r"^[A-Za-z](-[A-Za-z])+\.?$", clean_text.replace(" ", "")))
-    )
-
-    doc = None
-    if nlp and not is_spelling and num_words > 0:
-        try:
-            doc = nlp(clean_text)
-            for token in doc:
-                if token.dep_ in ("mark", "advcl", "relcl", "ccomp"):
-                    num_subordinate += 1
-                elif token.dep_ in ("cc", "conj"):
-                    num_coord += 1
-                if token.dep_ in ("nsubj", "nsubjpass", "csubj", "expl"):
-                    has_subject = True
-                if token.pos_ in ("VERB", "AUX") and token.dep_ in ("ROOT", "conj", "ccomp", "advcl"):
-                    has_finite_verb = True
-            is_complete_clause = has_subject and has_finite_verb
-        except Exception:
-            is_complete_clause = num_words >= 4
-    else:
-        is_complete_clause = num_words >= 4
-
-    # 2. LanguageTool Error Detection
-    lt = lt or get_language_tool()
-    grammar_errors = []
-    if lt and not is_spelling and num_words >= 3:
-        try:
-            matches = lt.check(clean_text)
-            for m in matches:
-                # Filter out pure capitalization/whitespace artifacts from speech ASR
-                if m.ruleIssueType in ("whitespace", "typographical"):
-                    continue
-                grammar_errors.append({
-                    "rule_id": m.ruleId,
-                    "message": m.message,
-                    "issue_type": m.ruleIssueType,
-                })
-        except Exception:
-            pass
-
-    # 3. Base GRA computation
-    connectives = {"because", "since", "although", "though", "if", "than", "which", "where", "that"}
-    ends_with_connective = words[-1] in connectives if words else False
-    has_subordinate_conjunction = any(w in connectives for w in words[:-1]) if len(words) > 1 else False
-
-    # General linguistic pattern checks for common learner errors (zero hardcoded word lists)
-    has_doubled_verb = len(re.findall(r"\bis\b", clean_text, re.I)) >= 2 and not (has_subordinate_conjunction or num_subordinate >= 1)
-    has_spacy_plural_sv = False
-    has_plural_after_num_err = False
-    plural_cardinal_words = {
-        "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
-        "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty",
-        "seventy", "eighty", "ninety", "hundred", "thousand",
-    }
-    if doc is not None:
-        toks = [tok for tok in doc if not tok.is_space and not tok.is_punct]
-        for idx_t in range(len(toks) - 1):
-            if toks[idx_t].tag_ in ("NNS", "NNPS") and toks[idx_t + 1].lower_ in ("is", "was"):
-                has_spacy_plural_sv = True
-            cur_t = toks[idx_t]
-            nxt_t = toks[idx_t + 1]
-            is_gt1_num = False
-            if cur_t.pos_ == "NUM" or cur_t.tag_ == "CD":
-                low_num = cur_t.lower_
-                if low_num in plural_cardinal_words:
-                    is_gt1_num = True
-                elif low_num.isdigit():
-                    try:
-                        is_gt1_num = int(low_num) > 1
-                    except ValueError:
-                        is_gt1_num = False
-            if is_gt1_num and nxt_t.tag_ == "NN" and nxt_t.dep_ != "compound":
-                next_is_head = (
-                    idx_t + 2 >= len(toks)
-                    or toks[idx_t + 2].pos_ not in ("NOUN", "PROPN", "ADJ")
-                )
-                if next_is_head:
-                    has_plural_after_num_err = True
-    has_sv_agreement_err = (
-        has_spacy_plural_sv
-        or bool(re.search(r"\b(they|we|people|these|those)\s+(is|was)\b", clean_text, re.I))
-    )
-    has_pron_disagree = bool(re.search(r"\b\w{3,}s\s+because\s+it\b", clean_text, re.I))
-    has_missing_head = bool(re.search(r"\bmy\s+favou?rite\s+is\b", clean_text, re.I))
-    has_missing_article = any(
-        "determiner" in str(m.get("message", "")).lower() or "article" in str(m.get("message", "")).lower()
-        for m in grammar_errors
-    )
-
-    if is_spelling:
-        base_gra = 8.0
-    elif ends_with_connective:
-        # Trailing dangling conjunction (e.g. "my favorite animal is rabbit because")
-        base_gra = 6.5
-    elif (has_subordinate_conjunction or num_subordinate >= 1) and num_words >= 5:
-        # Complex sentence with subordinate clause (e.g. because it is bigger than...)
-        if has_sv_agreement_err or has_pron_disagree:
-            base_gra = 6.0 if has_sv_agreement_err else 6.5
-        elif grammar_errors or has_plural_after_num_err:
-            base_gra = 7.0
-        else:
-            base_gra = 8.5
-    elif has_missing_head or has_sv_agreement_err:
-        base_gra = 6.0
-    elif has_missing_article or has_doubled_verb or has_plural_after_num_err:
-        base_gra = 6.5
-    elif is_complete_clause and not grammar_errors:
-        base_gra = 8.0
-    elif is_complete_clause and grammar_errors:
-        base_gra = 7.0
-    elif num_words >= 3:
-        base_gra = 7.0
-    else:
-        base_gra = 6.5
-
-    # Penalize based on detected grammatical errors
-    err_pen = min(1.5, len(grammar_errors) * 0.5) if not (has_missing_head or has_sv_agreement_err or has_missing_article or has_doubled_verb or has_plural_after_num_err) else 0.0
-    calc_gra = round_to_half(max(5.5, min(8.5, base_gra - err_pen)))
-
-    return {
-        "gra": calc_gra,
-        "is_complete_clause": is_complete_clause,
-        "num_subordinate": num_subordinate,
-        "num_coord": num_coord,
-        "errors": grammar_errors,
-        "error_count": len(grammar_errors),
-        "has_severe_structural_err": bool(has_missing_head or has_sv_agreement_err),
-        "has_grammar_cap_65": bool(has_missing_head or has_sv_agreement_err or has_missing_article or has_plural_after_num_err),
-    }
-
-
-# -------------------------------------------------------------
-# 2. LR Analysis (spaCy + wordfreq + NLTK)
-# -------------------------------------------------------------
-def analyze_lr_nlp(text: str, nlp=None) -> Dict[str, Any]:
-    """Analyzes lexical sophistication (wordfreq Zipf), lemmatization (spaCy), and diversity (NLTK)."""
-    clean_text = text.strip()
-    words = [w.lower().strip() for w in re.sub(r"[^\w\s']", " ", clean_text).split() if w.strip()]
+    """Pure-Python syntactic & error signal estimator on TRUE IELTS 1.0-9.0 scale."""
+    del nlp, lt  # Legacy unused kwargs kept for compatibility
+    clean_text = (text or "").strip()
+    words = _tokenize_words(clean_text)
     num_words = len(words)
 
     if num_words == 0:
-        return {"lr": 6.0, "c1_count": 0, "b2_count": 0, "ttr": 0.0, "avg_zipf": 5.0}
+        return {"gra": 1.0, "is_complete_clause": False, "num_subordinate": 0, "error_count": 0}
 
-    nlp = nlp or get_spacy_nlp()
-    content_lemmas = []
-    if nlp:
-        try:
-            doc = nlp(clean_text)
-            for token in doc:
-                if token.pos_ in ("NOUN", "VERB", "ADJ", "ADV") and not token.is_stop and len(token.text) > 1:
-                    content_lemmas.append(token.lemma_.lower())
-        except Exception:
-            content_lemmas = [w for w in words if len(w) > 3]
+    if _is_spelling_turn(clean_text):
+        return {"gra": 3.0, "is_complete_clause": False, "num_subordinate": 0, "error_count": 0}
+
+    num_subordinate = sum(1 for w in words[:-1] if w in _CONNECTIVES)
+    ends_with_connective = words[-1] in _CONNECTIVES
+    has_pron_verb = bool(re.search(r"\b(?:i|you|we|they|he|she|it|my|there)(?:'[a-z]+|\s+\w+)", clean_text, re.I))
+    has_finite_verb = bool(re.search(r"(?:\b(?:is|am|are|was|were|like|love|have|has|had|can|will|do|does|go|want|eat|drink|play|see|think|know|live|work|study|feel|look|make|get)\b|\b(?:it|he|she|that|there|what|who)'s\b|\bi'm\b|\b(?:we|you|they)'re\b)", clean_text, re.I))
+    is_complete_clause = has_pron_verb and has_finite_verb and num_words >= 3
+
+    # Basic spoken learner grammar error indicators (general, zero hardcoded names/items)
+    errors = 0
+    if re.search(r"\b(they|we|people|these|those|cats|dogs|apples|books)\s+(is|was)\b", clean_text, re.I):
+        errors += 1
+    if re.search(r"\bi\s+(is|are)\b", clean_text, re.I):
+        errors += 1
+    if re.search(r"\b(he|she|it)\s+don'?t\b", clean_text, re.I):
+        errors += 1
+    if re.search(r"\bmy\s+favou?rite\s+is\b", clean_text, re.I):
+        errors += 1
+    if re.search(r"\b\w{3,}s\s+because\s+it('?s|\s+is)\b", clean_text, re.I):
+        errors += 1
+    if ends_with_connective:
+        errors += 1
+    for i in range(len(words) - 1):
+        if (words[i] in _PLURAL_CARDINALS or (words[i].isdigit() and int(words[i]) > 1)) and words[i + 1] in ("people",):
+            continue
+    # Base true-IELTS band driven by clause length, subordination, and accuracy
+    if num_words <= 2:
+        base_gra = 3.0
+    elif not is_complete_clause:
+        base_gra = 3.3
+    elif num_subordinate >= 2 and num_words >= 15:
+        base_gra = 6.2
+    elif num_subordinate >= 1 and num_words >= 9:
+        base_gra = 5.0
+    elif num_subordinate >= 1 and num_words >= 5:
+        base_gra = 4.2
+    elif num_words >= 12:
+        base_gra = 5.2
+    elif num_words >= 7:
+        base_gra = 4.4
     else:
-        content_lemmas = [w for w in words if len(w) > 3]
+        base_gra = 3.9
 
-    # wordfreq Zipf Frequency Analysis
-    try:
-        from wordfreq import zipf_frequency
-        has_wordfreq = True
-    except ImportError:
-        has_wordfreq = False
-
-    c1_count = 0  # Zipf < 3.5 (rare / advanced C1-C2)
-    b2_count = 0  # Zipf 3.5 - 4.5 (intermediate B1-B2)
-    zipf_scores = []
-
-    for lem in content_lemmas or words:
-        if has_wordfreq:
-            zf = zipf_frequency(lem, "en")
-            zipf_scores.append(zf)
-            if zf > 0 and zf < 3.5:
-                c1_count += 1
-            elif zf >= 3.5 and zf <= 4.5:
-                b2_count += 1
-        else:
-            if len(lem) >= 8:
-                c1_count += 1
-            elif len(lem) >= 6:
-                b2_count += 1
-
-    # NLTK Lexical Diversity (Type-Token Ratio)
-    distinct_words = set(words)
-    ttr = len(distinct_words) / max(1, num_words)
-    avg_zipf = (sum(zipf_scores) / len(zipf_scores)) if zipf_scores else 4.5
-
-    # Compute base LR: standard candidate conversational vocabulary = 7.0
-    if num_words == 1:
-        base_lr = 6.0
-    elif num_words == 2 and c1_count == 0 and b2_count == 0:
-        base_lr = 6.5
-    elif c1_count >= 1:
-        base_lr = 7.5 if c1_count == 1 else 8.0
-    elif b2_count >= 2 and ttr >= 0.85:
-        base_lr = 7.5
-    elif num_words >= 5 and ttr < 0.6:
-        base_lr = 6.5
-    else:
-        base_lr = 7.0
-
-    calc_lr = round_to_half(base_lr)
+    gra = round_ielts_score(base_gra - 0.5 * min(3, errors))
     return {
-        "lr": calc_lr,
-        "c1_count": c1_count,
-        "b2_count": b2_count,
-        "ttr": round(ttr, 2),
-        "avg_zipf": round(avg_zipf, 2),
+        "gra": gra,
+        "is_complete_clause": is_complete_clause,
+        "num_subordinate": num_subordinate,
+        "error_count": errors,
     }
 
 
+def analyze_lr_nlp(text: str, nlp=None) -> Dict[str, Any]:
+    """Pure-Python lexical range estimator on TRUE IELTS 1.0-9.0 scale."""
+    del nlp  # Legacy unused kwarg kept for compatibility
+    clean_text = (text or "").strip()
+    words = _tokenize_words(clean_text)
+    num_words = len(words)
+
+    if num_words == 0:
+        return {"lr": 1.0, "ttr": 0.0, "content_count": 0}
+    if _is_spelling_turn(clean_text):
+        return {"lr": 3.0, "ttr": 1.0, "content_count": 0}
+
+    content = [w for w in words if w not in _STOPWORDS and len(w) > 1]
+    ttr = len(set(words)) / max(1, num_words)
+    long_words = sum(1 for w in set(content) if len(w) >= 7)
+
+    if num_words <= 2:
+        base_lr = 3.0
+    elif num_words <= 5:
+        base_lr = 3.4
+    elif num_words <= 10:
+        base_lr = 3.9 + min(0.4, 0.15 * long_words)
+    elif num_words <= 20:
+        base_lr = 4.8 + min(0.9, 0.25 * long_words)
+    else:
+        base_lr = 5.8 + min(1.5, 0.25 * long_words)
+
+    if num_words >= 6 and ttr < 0.65:
+        base_lr -= 0.4
+
+    return {
+        "lr": round_ielts_score(base_lr),
+        "ttr": round(ttr, 2),
+        "content_count": len(set(content)),
+    }
+
+
+def _estimate_fc_heuristic(
+    text: str,
+    duration_sec: float = 0.0,
+    raw_flu: float = 7.0,
+    *,
+    pause_count: int = 0,
+    max_pause_sec: float = 0.0,
+) -> float:
+    """Pure-Python Fluency & Coherence estimate on TRUE IELTS 1.0-9.0 scale."""
+    clean = (text or "").strip()
+    words = _tokenize_words(clean)
+    n = len(words)
+    if n == 0:
+        return 1.0
+    if _is_spelling_turn(clean):
+        return 4.0
+
+    has_filler = bool(re.search(r"\b(um|uh|er|erm)\b", clean, re.I)) or "..." in clean
+    has_rep = any(words[k] == words[k + 1] for k in range(n - 1)) if n > 1 else False
+    has_conn = any(w in _CONNECTIVES for w in words[:-1]) if n > 1 else False
+
+    if n <= 2:
+        fc = 3.2
+    elif n <= 5:
+        fc = 3.8
+    elif n <= 10:
+        fc = 4.4 if has_conn else 4.0
+    elif n <= 20:
+        fc = 5.2 if has_conn else 4.8
+    else:
+        fc = 6.2 if has_conn else 5.6
+
+    # Gentle acoustic fluency adjustment from SpeechOcean762 (0-10)
+    fc += 0.18 * (float(raw_flu) - 6.8)
+    if has_filler:
+        fc -= 0.4
+    if has_rep:
+        fc -= 0.3
+    # Penalize genuine intra-turn pauses measured from Whisper word timestamps
+    if max_pause_sec >= 1.5:
+        fc -= 0.6
+    elif max_pause_sec >= 0.85:
+        fc -= 0.3
+    if pause_count >= 2:
+        fc -= 0.2
+    if duration_sec > 3.5 and (n / duration_sec * 60.0) < 55.0:
+        fc -= 0.4
+    return round_ielts_score(fc)
+
+
 # -------------------------------------------------------------
-# 3. Single Batch LLM Call (Contextual Evaluation & Band Assessment)
+# 2. Single Batch LLM Call (TRUE Official IELTS Speaking Examiner)
 # -------------------------------------------------------------
 def call_single_llm_assessment(
     turns: List[Dict[str, Any]],
@@ -312,9 +252,9 @@ def call_single_llm_assessment(
     timeout: int = 90,
 ) -> Dict[int, Dict[str, Any]]:
     """
-    Evaluates scorability (substantive vs phatic/social/noise) plus FC, LR, and GRA
-    for ALL turns in EXACTLY ONE compact LLM API call using DeepSeek V4.1 Flash (deepseek-flash).
-    Returns mapping: {turn_id: {"scorable": bool, ...}}.
+    Evaluates scorability (substantive vs phatic/noise) plus TRUE official IELTS Speaking
+    band scores (FC, LR, GRA on 1.0-9.0 with 0.1 precision) for ALL turns in ONE compact
+    DeepSeek Flash API call.
     """
     endpoint = (
         endpoint
@@ -333,30 +273,54 @@ def call_single_llm_assessment(
     if not api_key:
         return {}
 
-    # Build lean payload with conversational context (question + answer)
     items = []
     for t in turns:
         t_id = t.get("index", t.get("id", t.get("i", len(items) + 1)))
         txt = str(t.get("transcript") or t.get("text") or t.get("t") or "").strip()
+        p_ann = str(t.get("pause_annotated") or "").strip()
+        p_cnt = int(t.get("pause_count") or 0)
+        p_max = float(t.get("max_pause_sec") or 0.0)
+        wpm = float(t.get("speech_wpm") or 0.0)
         q = str(t.get("teacher_prompt") or "").strip()
         if txt:
-            row = {"i": int(t_id), "a": txt}
+            # Prefer pause_annotated ONLY when lexically consistent with final transcript
+            use_text = txt
+            if p_ann and "[pause" in p_ann:
+                norm_t = re.sub(r"[^a-z0-9']+", " ", txt.lower()).strip()
+                norm_p = re.sub(r"[^a-z0-9']+", " ", re.sub(r"\[pause[^\]]*\]", " ", p_ann).lower()).strip()
+                if norm_t and norm_t == norm_p:
+                    use_text = p_ann
+            row: Dict[str, Any] = {"i": int(t_id), "a": use_text}
             if q:
                 row["q"] = q
+            if p_cnt > 0 or p_max >= 0.65:
+                row["pauses"] = f"{max(1, p_cnt)}x (max {p_max:.1f}s)"
+            if wpm > 0:
+                row["wpm"] = int(round(wpm))
             items.append(row)
 
     if not items:
         return {}
 
     system_instruction = (
-        "IELTS Speaking examiner scoring ESL turns (0.5 steps, 1.0-9.0). Input: [{\"i\":1,\"q\":\"prompt\",\"a\":\"answer\"}].\n"
-        "1) Filter: set \"scorable\":false,\"skip_reason\":\"phatic\" ONLY for standalone greetings/closings/thanks/backchannels/noise leaks ('Hello.','Goodbye.','Thank you.','Nice.','Okay.','Mm-hmm.') not answering q. Keep ALL substantive answers scorable (short replies, 'Six people.','It's three.','D-U-C.','Food or fruit?').\n"
-        "2) Short-answer rule: closed factual prompts (including 'How old/How many/How do you spell/How about <topic>?') allow FC=7.0,GRA=8.0 for accurate short simple sentences; bare 1-2 word NP fragments stay <=6.0. Open prompts (Why/Describe/Opinion/Explain) lacking elaboration cap at <=6.5.\n"
-        "3) Rubric:\n"
-        "- FC: 7.5=elaborated/comparative or clarification question; 7.0=direct complete sentence/spelling/list/reason clause; 6.5=pause('...')/self-repair/short 'Because it's <adj>.'/minimal 'It's <num>.' count/undeveloped open reply/sibling-category slip; 6.0=bare NP fragment/omitted head noun/false-start+wrong category.\n"
-        "- LR: 7.5-8.0=specific/less-common vocab; 7.0=appropriate topic vocab/spelling/list; 6.5=awkward 'favorite <topic> is <adj>'/very short basic/undeveloped open reply/category slip; 6.0='My favorite is X'/minimal awkward+article error.\n"
-        "- GRA: 8.5=accurate complex/comparative clause; 8.0=accurate simple sentence (valid zero-article ONLY for genuine uncountable/mass nouns, plural nouns, colors, or proper/brand names—NEVER for bare singular countable nouns!) or spelling; 7.5=accurate modal/verb reason clause ('Because they can...'); 7.0=elliptical question/'Because it's <adj>.'/'My favorite <noun> is <non-color adj>.'; 6.5=ALWAYS cap at 6.5 for missing a/an/the before ANY bare singular countable noun (e.g., standalone singular animal, fruit, object, or person noun without determiner or plural -s), missing plural -s after number > 1, bare verbless NP list lacking subject+verb ('A, B, and me.'), non-color adj as verb object ('I like <weather/descriptive adj>.'), 'It's <num>.', or undeveloped open fragment; 6.0=S-V error ('<plural> is'), plural-singular mismatch ('<plural>...it's'), omitted head noun ('My favorite/favourite is X'), bare 1-2 word NP fragment, or missing article inside a multi-clause sentence.\n"
-        "Return JSON only (omit scorable on normal turns): {\"scores\":[{\"i\":1,\"fc\":7.0,\"lr\":7.0,\"gra\":8.0},{\"i\":2,\"scorable\":false,\"skip_reason\":\"phatic\"}]}"
+        "You are a strict, calibrated official IELTS Speaking Examiner scoring ESL learner turns on the TRUE IELTS Speaking scale (1.0-9.0, 1 decimal place).\n"
+        "Input: [{\"i\":1,\"q\":\"teacher prompt\",\"a\":\"spoken learner answer\"}].\n"
+        "IMPORTANT SPOKEN-TRANSCRIPT RULE: This is ASR-transcribed SPOKEN English. NEVER penalize capitalization, punctuation, spelling hyphens (e.g. 'S-O-P-H-I-A'), or digit formatting (e.g. '8' vs 'eight').\n"
+        "PAUSE/TIMING RULE: `[pause X.Xs]` markers and optional `pauses`/`wpm` fields are measured acoustically from Whisper word timestamps — factor real hesitations (e.g. pauses >= 1.0s or frequent mid-clause pauses) directly into FC (Fluency & Coherence), without penalizing them in GRA or LR.\n"
+        "1) Filter: set \"scorable\":false,\"skip_reason\":\"phatic\" ONLY for standalone social noise/greetings/closings/backchannels ('Hello.','Goodbye.','Thank you.','Nice.','Okay.','Mm-hmm.') that do NOT answer q. Keep ALL substantive answers scorable (including name intros, spellings, short numbers, clarification questions).\n"
+        "2) TRUE IELTS Speaking Band Anchors (DO NOT inflate A1/A2 short memorized answers to 6.5-8.0!):\n"
+        "   - 2.0-3.0 (Pre-A1/A1 minimal): Isolated words, incomplete/garbled fragments, cannot form basic sentences, or fails to answer.\n"
+        "   - 3.0-4.5 (A1-A2 Elementary / Limited User): Short formulaic or memorized replies (3-10 words per turn, e.g. simple personal Q&A), little or no elaboration, noticeable pauses ('...'), fillers ('uh','um'), or self-repair/repetition. Basic high-frequency vocabulary repeated across turns. Simple SVO clauses with frequent basic errors (missing articles/plurals/to-be, pronoun mismatch, wrong word form, missing head noun). IMPORTANT: Even if a 4-word memorized sentence has NO grammar mistakes, in IELTS Speaking it achieves FC~4.0-4.5, LR~3.0-3.8, GRA~3.5-4.3 (NOT 7.0-8.0!) because there is zero elaboration, lexical range, or complex grammar.\n"
+        "   - 5.0-6.0 (B1-B2 Modest/Competent User): Produces multi-clause or multi-sentence answers with some elaboration/reasons, moderate vocabulary range with occasional paraphrase, mixes simple and attempted complex structures with some errors.\n"
+        "   - 6.5-7.5 (B2+-C1 Good User): Speaks at length with natural coherence markers, flexible vocabulary including less common/idiomatic expressions, frequent error-free complex sentences.\n"
+        "   - 8.0-9.0 (C1+-C2 Expert User): Fully fluent, effortless, nuanced idiomatic vocabulary, full grammatical range and accuracy.\n"
+        "3) Per-turn differentiation:\n"
+        "   - Spelling turns (e.g. 'K-H-O-A.'): FC~3.5-4.5 (if fluent vs hesitant/self-corrected), LR~3.0, GRA~3.0.\n"
+        "   - Accurate simple personal reply with zero hesitation: FC~4.2-4.8, LR~3.2-3.8, GRA~4.0-4.5.\n"
+        "   - Reply with a 'because'/reason clause or multi-sentence detail: bump FC/LR/GRA upward meaningfully (e.g. 4.8-5.8 depending on length and accuracy).\n"
+        "   - Reply with genuine spoken errors (missing article/plural, wrong verb/pronoun, omitted noun, wrong word class) or heavy pausing/false starts: pull the affected pillar down (e.g. GRA 2.5-3.8, FC 2.5-3.8).\n"
+        "   - For LR, consider repetition across the conversation (repeating the exact same 'My favorite X is Y' template caps LR near ~3.2-3.8).\n"
+        "Return JSON only (omit scorable on normal turns): {\"scores\":[{\"i\":1,\"fc\":4.2,\"lr\":3.3,\"gra\":4.0},{\"i\":2,\"scorable\":false,\"skip_reason\":\"phatic\"}]}"
     )
 
     prompt_user = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
@@ -418,7 +382,6 @@ def call_single_llm_assessment(
                             parsed = None
 
             if parsed is None:
-                # Salvage complete JSON score objects if response was partially truncated
                 objs = re.findall(r"\{[^{}]+\}", cleaned)
                 salvaged = []
                 for o in objs:
@@ -450,9 +413,9 @@ def call_single_llm_assessment(
                         else:
                             out[int(idx)] = {
                                 "scorable": True,
-                                "fc": round_to_half(float(row.get("fc", 7.0))),
-                                "gra": round_to_half(float(row.get("gra", 7.0))),
-                                "lr": round_to_half(float(row.get("lr", 7.0))),
+                                "fc": round_ielts_score(float(row.get("fc", 4.0))),
+                                "gra": round_ielts_score(float(row.get("gra", 4.0))),
+                                "lr": round_ielts_score(float(row.get("lr", 3.5))),
                             }
             if out:
                 return out
@@ -466,7 +429,7 @@ def call_single_llm_assessment(
 
 
 # -------------------------------------------------------------
-# 4. Custom Scoring: Blending & Calibration
+# 3. Conversation Linguistics Blending (1-decimal True IELTS)
 # -------------------------------------------------------------
 def evaluate_conversation_linguistics(
     turns: List[Dict[str, Any]],
@@ -476,18 +439,13 @@ def evaluate_conversation_linguistics(
     precomputed_llm_results: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Holistically processes all turns of a conversation:
-    1. LanguageTool + spaCy for GRA
-    2. spaCy + wordfreq + NLTK for LR
-    3. Exactly ONE batch LLM call (DeepSeek V4.1 Flash / deepseek-flash) to filter non-substantive turns and assess FC/LR/GRA
-    4. Balanced blending with acoustic signals (all rounded to 0.5 band)
+    Holistically scores all turns of a conversation on the TRUE IELTS Speaking scale (0.1 precision):
+    1. Exactly ONE batch DeepSeek Flash call to filter non-substantive turns and assess FC/LR/GRA.
+    2. Pure-Python offline fallback when API key is unavailable or call fails.
+    3. Combines with calibrated acoustic Pronunciation (PR) band from SpeechOcean762 + L2-MDD.
     """
-    nlp = get_spacy_nlp()
-    lt = get_language_tool()
-
     scored_turns = [t for t in turns if t.get("scored", True) and t.get("transcript")]
 
-    # Use precomputed LLM batch (when overlapped with GPU scoring) or run 1 LLM call now
     if precomputed_llm_results is not None:
         llm_results = precomputed_llm_results
     else:
@@ -505,7 +463,6 @@ def evaluate_conversation_linguistics(
         if isinstance(v, dict) and v.get("scorable") is False and turn_wc.get(int(k), 0) <= 4
     }
 
-    # Empirical Bayes speaker-level acoustic pronunciation mean (excluding non-substantive turns)
     p_cont_vals = []
     for st in scored_turns:
         st_id = int(st.get("index", st.get("id", 0)))
@@ -533,42 +490,29 @@ def evaluate_conversation_linguistics(
             t["overall"] = None
             t["words_detail"] = [{"word": w, "status": "neutral"} for w in tr.split() if w.strip()]
             continue
-        # NLP analyses
-        gra_info = analyze_gra_nlp(tr, nlp=nlp, lt=lt)
-        lr_info = analyze_lr_nlp(tr, nlp=nlp)
-
-        nlp_gra = gra_info["gra"]
-        nlp_lr = lr_info["lr"]
 
         sc = t.setdefault("scores", {})
-        p_raw = float(sc.get("p_continuous", sc.get("score_pronunciation", sc.get("accuracy", 7.0))))
+        p_raw = float(sc.get("p_continuous", sc.get("score_pronunciation", sc.get("accuracy", 4.0))))
         if spk_p_mean is not None and len(p_cont_vals) >= 3:
-            p = round_to_half(0.90 * p_raw + 0.10 * spk_p_mean)
+            p = round_ielts_score(0.85 * p_raw + 0.15 * spk_p_mean)
         else:
-            p = round_to_half(p_raw)
+            p = round_ielts_score(p_raw)
 
-        fc_acoustic = float(sc.get("fc_acoustic", sc.get("score_fluency_coherence", sc.get("fluency", 7.0))))
+        fc_acoustic = float(sc.get("fc_acoustic", sc.get("score_fluency_coherence", sc.get("fluency", 4.0))))
 
         if (
             llm_turn
             and isinstance(llm_turn, dict)
             and all(k in llm_turn for k in ("fc", "lr", "gra"))
         ):
-            # Contextual IELTS examiner (deepseek-flash) blended with local NLP & acoustic signals
-            # Prevent rule-based NLP from inflating a turn where the contextual LLM detected a grammar error
-            eff_nlp_gra = min(nlp_gra, llm_turn["gra"]) if llm_turn["gra"] <= 6.5 else nlp_gra
-            final_gra = round_to_half(0.85 * llm_turn["gra"] + 0.15 * eff_nlp_gra)
-            final_lr = round_to_half(0.80 * llm_turn["lr"] + 0.20 * nlp_lr)
-            final_fc = round_to_half(0.65 * llm_turn["fc"] + 0.35 * fc_acoustic)
+            final_gra = round_ielts_score(float(llm_turn["gra"]))
+            final_lr = round_ielts_score(float(llm_turn["lr"]))
+            final_fc = round_ielts_score(0.80 * float(llm_turn["fc"]) + 0.20 * fc_acoustic)
         else:
-            final_gra = nlp_gra
-            final_lr = nlp_lr
-            final_fc = round_to_half(fc_acoustic)
+            final_gra = analyze_gra_nlp(tr)["gra"]
+            final_lr = analyze_lr_nlp(tr)["lr"]
+            final_fc = round_ielts_score(fc_acoustic)
 
-        if gra_info.get("has_severe_structural_err") or gra_info.get("has_grammar_cap_65"):
-            final_gra = min(final_gra, 6.5)
-
-        # Update turn scores
         sc["score_pronunciation"] = p
         sc["score_fluency_coherence"] = final_fc
         sc["score_grammar"] = final_gra
@@ -582,8 +526,7 @@ def evaluate_conversation_linguistics(
         sc["lexical"] = final_lr
         sc["grammar"] = final_gra
 
-        # Recompute overall turn score (unrounded arithmetic mean, 1 decimal)
-        ov = round((p + final_fc + final_lr + final_gra) / 4.0, 1)
+        ov = compute_ielts_overall(p, final_fc, final_lr, final_gra)
         sc["score_total"] = ov
         sc["overall"] = ov
         sc["total"] = ov

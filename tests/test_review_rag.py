@@ -1,13 +1,13 @@
-"""Offline unit tests for 2-stage human transcript review workflow & Qdrant RAG store.
+"""Offline unit tests for 2-stage human transcript review & saved-assessment ASR export.
 
-Runs completely offline on Windows without installing `qdrant-client` or `fastembed`.
+Runs completely offline on Windows without a live PostgreSQL server.
 """
 
 from __future__ import annotations
 
-import builtins
+from datetime import datetime, timezone
 import io
-import os
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -20,147 +20,94 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-class _FakeEmbedder:
-    def embed(self, texts):
-        vecs = []
-        for t in texts:
-            low = (t or "").lower()
-            v = [
-                1.0 if ("food" in low or "sausage" in low or "sushi" in low) else 0.0,
-                1.0 if ("age" in low or "old" in low) else 0.0,
-                1.0 if ("spell" in low or "k-h" in low) else 0.0,
-                0.1 + 0.01 * min(len(low), 50),
-            ]
-            vecs.append(v)
-        return vecs
+class _FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params=None):
+        self.conn.executed.append((sql, params))
+
+    def fetchall(self):
+        return list(self.conn.rows)
 
 
-class ReviewRagTests(unittest.TestCase):
-    def test_is_meaningful_edit_and_deterministic_point_id(self):
-        from infer.rag_store import is_meaningful_edit, make_point_id
+class _FakeConn:
+    def __init__(self, rows=None):
+        self.rows = rows or []
+        self.executed = []
 
-        # Casing, punctuation, and whitespace only -> NOT meaningful
-        self.assertFalse(is_meaningful_edit("My name is du", "My name is Du."))
-        self.assertFalse(is_meaningful_edit("  Yes,  it is! ", "Yes, it is."))
-        self.assertFalse(is_meaningful_edit("Hello", ""))
+    def __enter__(self):
+        return self
 
-        # Lexical / phonetic repair -> meaningful
-        self.assertTrue(is_meaningful_edit("Yes, I like sausage.", "Yes, I like sushi."))
-        self.assertTrue(is_meaningful_edit("T-H-A-O.", "K-H-O-A."))
+    def __exit__(self, exc_type, exc, tb):
+        return False
 
-        id1 = make_point_id("Yes, I like sausage.", "What food do you like?", "student")
-        id2 = make_point_id("  yes i like sausage ", "what food do you like", "S")
-        id3 = make_point_id("Yes, I like pizza.", "What food do you like?", "student")
-        self.assertEqual(id1, id2)
-        self.assertNotEqual(id1, id3)
+    def cursor(self):
+        return _FakeCursor(self)
 
-    def test_rag_store_graceful_noop_when_packages_missing(self):
-        from infer.rag_store import AsrCorrectionRagStore
 
-        real_import = builtins.__import__
+class ReviewDatasetTests(unittest.TestCase):
+    def test_sanitize_assessment_result_keeps_review_and_edit_metadata(self):
+        import backend_api
 
-        def _block_qdrant_imports(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.startswith("qdrant_client") or name.startswith("fastembed"):
-                raise ImportError(f"Blocked optional package: {name}")
-            return real_import(name, globals, locals, fromlist, level)
+        raw = {
+            "mode": "teacher_student",
+            "transcript_reviewed": True,
+            "duration_sec": 6.0,
+            "teacher": {"role": "teacher", "scored": False, "transcript": "What food do you like?", "scores": {}},
+            "student": {"role": "student", "scored": True, "transcript": "I like sushi.", "scores": {"overall": 7.5, "p": 7.5, "fc": 7.5, "lr": 7.5, "gra": 7.5}},
+            "dialogue": {
+                "turns": [
+                    {
+                        "role": "teacher",
+                        "start_sec": 0.0,
+                        "end_sec": 2.0,
+                        "duration_sec": 2.0,
+                        "transcript": "What food do you like?",
+                        "scored": False,
+                        "was_edited": False,
+                        "asr_before": "What food do you like?",
+                    },
+                    {
+                        "role": "student",
+                        "start_sec": 2.2,
+                        "end_sec": 4.2,
+                        "duration_sec": 2.0,
+                        "transcript": "I like sushi.",
+                        "teacher_prompt": "What food do you like?",
+                        "scored": True,
+                        "was_edited": True,
+                        "asr_before": "I like sausage.",
+                        "scores": {"overall": 7.5, "p": 7.5, "fc": 7.5, "lr": 7.5, "gra": 7.5},
+                    },
+                ]
+            },
+        }
+        clean = backend_api._sanitize_assessment_result(raw, "http://127.0.0.1:8000")
+        self.assertTrue(clean["transcript_reviewed"])
+        t0, t1 = clean["dialogue"]["turns"]
+        # Unchanged turn stays lean (no redundant asr_before/was_edited)
+        self.assertNotIn("was_edited", t0)
+        self.assertNotIn("asr_before", t0)
+        # Edited turn preserves before/after + teacher_prompt
+        self.assertTrue(t1["was_edited"])
+        self.assertEqual(t1["asr_before"], "I like sausage.")
+        self.assertEqual(t1["teacher_prompt"], "What food do you like?")
 
-        store = AsrCorrectionRagStore(url="http://127.0.0.1:6333", enabled=True)
-        with patch("builtins.__import__", side_effect=_block_qdrant_imports):
-            saved = store.upsert_corrections([
-                {"teacher_prompt": "What food?", "asr_before": "sausage", "human_after": "sushi"}
-            ])
-            hints = store.retrieve_for_turns([
-                {"role": "teacher", "transcript": "What food?"},
-                {"role": "student", "transcript": "I like sausage."},
-            ])
-        self.assertEqual(saved, 0)
-        self.assertEqual(hints, [])
-
-    def test_rag_store_upsert_and_retrieve_with_mocked_client(self):
-        from infer.rag_store import AsrCorrectionRagStore, format_rag_hints_block
-
-        fake_client = MagicMock()
-        fake_client.collection_exists.return_value = False
-        store = AsrCorrectionRagStore(
-            client=fake_client,
-            embedder=_FakeEmbedder(),
-            enabled=True,
-        )
-
-        saved = store.upsert_corrections([
-            # Unchanged casing -> skipped
-            {"teacher_prompt": "How are you?", "asr_before": "i am fine", "human_after": "I am fine.", "role": "student"},
-            # Meaningful edit -> saved
-            {"teacher_prompt": "What food do you like?", "asr_before": "I like sausage.", "human_after": "I like sushi.", "role": "student"},
-            # Duplicate normalized -> deduplicated
-            {"teacher_prompt": "what food do you like", "asr_before": "i like sausage", "human_after": "I like sushi.", "role": "student"},
-        ])
-        self.assertEqual(saved, 1)
-        fake_client.create_collection.assert_called_once()
-        fake_client.upsert.assert_called_once()
-        upserted_points = fake_client.upsert.call_args.kwargs["points"]
-        self.assertEqual(len(upserted_points), 1)
-        payload = upserted_points[0]["payload"] if isinstance(upserted_points[0], dict) else upserted_points[0].payload
-        self.assertEqual(payload["asr_before"], "I like sausage.")
-        self.assertEqual(payload["human_after"], "I like sushi.")
-        self.assertEqual(payload["teacher_prompt"], "What food do you like?")
-
-        fake_client.collection_exists.return_value = True
-        fake_client.query_points.return_value = SimpleNamespace(points=[
-            SimpleNamespace(
-                score=0.91,
-                payload={
-                    "teacher_prompt": "What food do you like?",
-                    "asr_before": "I like sausage.",
-                    "human_after": "I like sushi.",
-                    "role": "student",
-                },
-            ),
-            SimpleNamespace(
-                score=0.50,  # Below threshold -> filtered
-                payload={
-                    "teacher_prompt": "Other?",
-                    "asr_before": "foo",
-                    "human_after": "bar",
-                    "role": "student",
-                },
-            ),
-        ])
-
-        hints = store.retrieve_for_turns(
-            [
-                {"role": "teacher", "transcript": "What food do you like?"},
-                {"role": "student", "transcript": "Yes, sausage."},
-            ],
-            min_score=0.72,
-            max_hints=4,
-        )
-        self.assertEqual(len(hints), 1)
-        self.assertEqual(hints[0]["human_after"], "I like sushi.")
-        block = format_rag_hints_block(hints)
-        self.assertIn("[RAG_HINTS]", block)
-        self.assertIn('ASR: "I like sausage." -> "I like sushi."', block)
-
-    def test_asr_error_corrector_injects_rag_hints_and_keeps_guards(self):
+    def test_asr_error_corrector_has_no_rag_hints_and_keeps_guards(self):
         from infer.asr_error_correction import AsrErrorCorrector
-
-        fake_rag = MagicMock()
-        fake_rag.enabled = True
-        fake_rag.retrieve_for_turns.return_value = [
-            {
-                "teacher_prompt": "What food do you like?",
-                "asr_before": "I like sausage.",
-                "human_after": "I like sushi.",
-                "score": 0.92,
-            }
-        ]
 
         corrector = AsrErrorCorrector(
             endpoint="https://api.deepseek.com/chat/completions",
             model="deepseek-flash",
             api_key="sk-test",
             enable_llm=True,
-            rag_store=fake_rag,
         )
         turns = [
             {"turn_id": 1, "role": "T", "transcript": "How old are you?"},
@@ -188,13 +135,110 @@ class ReviewRagTests(unittest.TestCase):
         with patch("infer.asr_error_correction.post_llm_chat_completion", side_effect=fake_post):
             out = corrector.correct_turns(turns)
 
-        self.assertIn("[RAG_HINTS]", captured["system"])
-        self.assertIn("[RAG_HINTS]", captured["user"])
-        self.assertIn('"I like sausage." -> "I like sushi."', captured["user"])
-        # RAG-assisted food fix accepted
+        self.assertNotIn("RAG_HINTS", captured["system"])
+        self.assertNotIn("RAG_HINTS", captured["user"])
         self.assertEqual(out[3]["transcript"], "Yes, I like sushi.")
         # Cross-turn number borrowing into age turn MUST still be blocked by deterministic guard
         self.assertEqual(out[1]["transcript"], "Am I is all?")
+
+    def test_export_asr_dataset_writes_jsonl_and_copies_wav(self):
+        from scripts.export_asr_dataset import export_asr_training_samples
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            media_root = td_path / "media"
+            clip_dir = media_root / "conversations" / "teacher-1"
+            clip_dir.mkdir(parents=True, exist_ok=True)
+            clip_path = clip_dir / "turn_1.wav"
+            clip_path.write_bytes(b"RIFFEXPORTWAVE")
+            full_path = clip_dir / "full_conv.webm"
+            full_path.write_bytes(b"FULLAUDIOBYTES")
+
+            rows = [
+                {
+                    "assessment_id": "11111111-1111-1111-1111-111111111111",
+                    "assessment_title": "Hội thoại 1-1 · Duc",
+                    "full_audio_url": "/api/media/conversations/teacher-1/full_conv.webm",
+                    "turn_index": 2,
+                    "role": "student",
+                    "student_name": "Duc",
+                    "teacher_prompt": "What food do you like?",
+                    "asr_before": "I like sausage.",
+                    "human_after": "I like sushi.",
+                    "was_edited": True,
+                    "transcript_reviewed": True,
+                    "audio_url": "/api/media/conversations/teacher-1/turn_1.wav",
+                    "duration_sec": 2.2,
+                    "created_at": datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc),
+                },
+                {
+                    "assessment_id": "22222222-2222-2222-2222-222222222222",
+                    "assessment_title": "Hội thoại 1-1 · Lan",
+                    "full_audio_url": None,
+                    "turn_index": 1,
+                    "role": "student",
+                    "student_name": "Lan",
+                    "teacher_prompt": "Hello?",
+                    "asr_before": "hi",
+                    "human_after": "hey",
+                    "was_edited": True,
+                    "transcript_reviewed": True,
+                    "audio_url": "/api/media/conversations/teacher-1/missing.wav",
+                    "duration_sec": 1.0,
+                    "created_at": datetime(2026, 12, 19, 10, 5, tzinfo=timezone.utc),
+                },
+            ]
+            fake_conn = _FakeConn(rows=rows)
+            fake_psycopg = SimpleNamespace(connect=lambda *a, **kw: fake_conn)
+            fake_rows_mod = SimpleNamespace(dict_row=object())
+            out_dir = td_path / "exported"
+
+            with patch.dict(sys.modules, {"psycopg": fake_psycopg, "psycopg.rows": fake_rows_mod}):
+                summary = export_asr_training_samples(
+                    out_dir,
+                    database_url="postgresql://user:pass@127.0.0.1:5432/speakai",
+                    media_root=media_root,
+                    reviewed_only=True,
+                    include_full_audio=True,
+                )
+
+            self.assertEqual(summary["exported"], 1)
+            self.assertEqual(summary["full_audio_exported"], 1)
+            self.assertEqual(summary["skipped_missing"], 1)
+            self.assertIn("FROM public.assessments a", fake_conn.executed[0][0])
+            manifest = out_dir / "metadata.jsonl"
+            self.assertTrue(manifest.is_file())
+            lines = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["text"], "I like sushi.")
+            self.assertEqual(lines[0]["asr_before"], "I like sausage.")
+            self.assertEqual(lines[0]["assessment_id"], "11111111-1111-1111-1111-111111111111")
+            self.assertTrue(lines[0]["was_edited"])
+            self.assertTrue(lines[0]["transcript_reviewed"])
+            self.assertEqual(lines[0]["audio"], "audio/11111111-1111-1111-1111-111111111111_turn_002.wav")
+            self.assertEqual(lines[0]["full_audio"], "full_audio/11111111-1111-1111-1111-111111111111.webm")
+            self.assertTrue((out_dir / lines[0]["audio"]).is_file())
+            self.assertTrue((out_dir / lines[0]["full_audio"]).is_file())
+
+    def test_no_qdrant_or_redundant_dataset_table_refs(self):
+        schema_txt = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+        self.assertNotIn("asr_training_samples", schema_txt)
+        self.assertFalse((REPO_ROOT / "db" / "migrations" / "003_asr_training_samples.sql").exists())
+        self.assertFalse((REPO_ROOT / "infer" / "asr_dataset_store.py").exists())
+
+        banned = ("qdrant", "fastembed")
+        check_files = [
+            REPO_ROOT / "requirements.txt",
+            REPO_ROOT / "configs" / "pronunciation.yaml",
+            *sorted((REPO_ROOT / "scripts").glob("*.sh")),
+        ]
+        for path in check_files:
+            content = path.read_text(encoding="utf-8").lower()
+            for token in banned:
+                self.assertNotIn(token, content, msg=f"Found leftover '{token}' in {path}")
+        self.assertFalse((REPO_ROOT / "infer" / "rag_store.py").exists())
+        self.assertFalse((REPO_ROOT / "scripts" / "seed_qdrant_rag.py").exists())
+        self.assertFalse((REPO_ROOT / "db" / "migrations" / "002_qdrant_asr_rag_seed.json").exists())
 
     def test_pipeline_score_confirmed_conversation_handles_edit_swap_and_delete(self):
         from infer.pipeline import SpeakingPipeline
@@ -274,20 +318,20 @@ class ReviewRagTests(unittest.TestCase):
              patch("models.pronunciation_scorer.PronunciationScorer.generate_transformer_feedback", return_value={"summary": "ok", "tips": []}):
             res = pipe.score_confirmed_conversation(prepared, confirmed)
 
+        self.assertTrue(res["transcript_reviewed"])
         self.assertEqual(res["mode"], "teacher_student")
         self.assertEqual(res["teacher"]["sentence_count"], 1)
         self.assertEqual(res["student"]["sentence_count"], 1)
         self.assertEqual(res["student"]["sentences"][0]["transcript"], "I like sushi.")
         self.assertEqual(res["student"]["sentences"][0]["teacher_prompt"], "What food do you like?")
         self.assertEqual(len(res["dialogue"]["turns"]), 2)
+        self.assertNotIn("was_edited", res["dialogue"]["turns"][0])
+        self.assertTrue(res["dialogue"]["turns"][1]["was_edited"])
+        self.assertEqual(res["dialogue"]["turns"][1]["asr_before"], "I like sausage.")
 
     def test_backend_two_stage_review_confirm_and_cancel_endpoints(self):
         from fastapi.testclient import TestClient
         import backend_api
-
-        fake_rag = MagicMock()
-        fake_rag.upsert_corrections.return_value = 1
-        fake_rag.health_status.return_value = {"enabled": True, "connected": True, "points_count": 3}
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -356,7 +400,6 @@ class ReviewRagTests(unittest.TestCase):
                      patch("backend_api._cleanup_stale_audio_temp"), \
                      patch("backend_api._get_runtime_pipeline", return_value=fake_pipe), \
                      patch("backend_api._convert_to_wav_16k", side_effect=lambda src, dst: Path(dst).write_bytes(b"RIFF0000WAVE")), \
-                     patch("infer.rag_store.get_rag_store", return_value=fake_rag), \
                      patch("backend_api.AUDIO_TEMP_DIR", str(td_path)):
                     with TestClient(backend_api.app) as client:
                         # 1. Start with require_review=true -> reaches awaiting_review
@@ -395,24 +438,16 @@ class ReviewRagTests(unittest.TestCase):
                         self.assertEqual(res_conf.status_code, 200)
                         conf_json = res_conf.json()
                         self.assertEqual(conf_json["edited_turns_count"], 1)
-                        self.assertEqual(conf_json["rag_saved_count"], 1)
-                        fake_rag.upsert_corrections.assert_called_once_with([
-                            {
-                                "teacher_prompt": "what food do you like",
-                                "asr_before": "I like sausage.",
-                                "human_after": "I like sushi.",
-                                "role": "student",
-                            }
-                        ])
+                        self.assertNotIn("dataset_saved_count", conf_json)
 
                         res_done = client.get(f"/assess_status/{tid}").json()["data"]
                         self.assertEqual(res_done["status"], "completed")
                         self.assertEqual(res_done["result"]["student"]["transcript"], "I like sushi.")
 
-                        # 3. Health check includes qdrant summary
+                        # 3. Health check no longer includes qdrant
                         res_health = client.get("/health")
                         self.assertEqual(res_health.status_code, 200)
-                        self.assertEqual(res_health.json()["qdrant"]["points_count"], 3)
+                        self.assertNotIn("qdrant", res_health.json())
 
                         # 4. Cancel path cleans split_dir
                         split_cancel = td_path / "split_cancel"
@@ -443,25 +478,24 @@ class ReviewRagTests(unittest.TestCase):
         from infer.hybrid_nlp_scorer import analyze_gra_nlp
         from infer.pipeline import SpeakingPipeline
 
-        hi = SpeakingPipeline.calibrate_scores_with_phonemes({"final": 9.5, "accuracy": 9.5}, [])
-        mid = SpeakingPipeline.calibrate_scores_with_phonemes({"final": 8.15, "accuracy": 8.15}, [])
-        lo = SpeakingPipeline.calibrate_scores_with_phonemes({"final": 6.8, "accuracy": 6.8}, [])
-        vlo = SpeakingPipeline.calibrate_scores_with_phonemes({"final": 5.5, "accuracy": 5.5}, [])
-        self.assertGreaterEqual(hi["p"], 8.0)
-        self.assertEqual(mid["p"], 7.5)
-        self.assertLessEqual(lo["p"], 6.5)
-        self.assertLessEqual(vlo["p"], 5.5)
+        c1 = SpeakingPipeline.calibrate_scores_with_phonemes({"total": 9.3, "accuracy": 9.3, "prosodic": 9.2}, [], l2_err_ratio=0.04)
+        b2 = SpeakingPipeline.calibrate_scores_with_phonemes({"total": 8.7, "accuracy": 8.7, "prosodic": 8.6}, [], l2_err_ratio=0.09)
+        a2_hi = SpeakingPipeline.calibrate_scores_with_phonemes({"total": 7.72, "accuracy": 7.92, "prosodic": 7.64}, [], l2_err_ratio=0.245)
+        a2_lo = SpeakingPipeline.calibrate_scores_with_phonemes({"total": 6.49, "accuracy": 6.68, "prosodic": 6.78}, [], l2_err_ratio=0.368)
+        self.assertGreaterEqual(c1["p"], 7.0)
+        self.assertTrue(6.0 <= b2["p"] <= 7.0)
+        self.assertTrue(4.1 <= a2_hi["p"] <= 4.9)
+        self.assertTrue(3.4 <= a2_lo["p"] <= 4.2)
+        self.assertGreater(c1["p"], b2["p"])
+        self.assertGreater(b2["p"], a2_hi["p"])
+        self.assertGreater(a2_hi["p"], a2_lo["p"])
 
-        err_turn = analyze_gra_nlp("My mom, Dad, three sister, and me.")
-        self.assertTrue(err_turn["has_grammar_cap_65"])
-        self.assertLessEqual(err_turn["gra"], 6.5)
+        err_turn = analyze_gra_nlp("My favorite is soda.")
+        self.assertGreaterEqual(err_turn["error_count"], 1)
+        self.assertLessEqual(err_turn["gra"], 4.0)
 
-        ok_plural = analyze_gra_nlp("There are three people in my family.")
-        self.assertFalse(ok_plural["has_grammar_cap_65"])
-        self.assertGreaterEqual(ok_plural["gra"], 7.5)
-
-        ok_one = analyze_gra_nlp("I have one cat.")
-        self.assertFalse(ok_one["has_grammar_cap_65"])
+        ok_complex = analyze_gra_nlp("Because it's bigger than the other animals at once.")
+        self.assertGreater(ok_complex["gra"], err_turn["gra"])
 
     def test_rms_vad_timestamps_and_classroom_analyzer_end_to_end(self):
         import numpy as np
@@ -490,37 +524,6 @@ class ReviewRagTests(unittest.TestCase):
         sql = (REPO_ROOT / "db" / "migrations" / "002_schema_and_settings_sync.sql").read_text(encoding="utf-8")
         self.assertIn("classroom_analyses", sql)
         self.assertIn("revidapi", sql)
-
-    def test_qdrant_initial_seed_migration_file_and_idempotent_seed(self):
-        import json
-        from infer.rag_store import AsrCorrectionRagStore, DEFAULT_RAG_SEED_PATH, is_meaningful_edit
-
-        self.assertTrue(DEFAULT_RAG_SEED_PATH.is_file())
-        data = json.loads(DEFAULT_RAG_SEED_PATH.read_text(encoding="utf-8"))
-        records = data.get("records") or []
-        self.assertGreaterEqual(len(records), 20)
-        for rec in records:
-            self.assertTrue(is_meaningful_edit(rec["asr_before"], rec["human_after"]), msg=f"Bad seed rec: {rec}")
-
-        before_set = {r["asr_before"] for r in records}
-        for excluded in ("I like blue.", "My favorite food is sushi.", "I'm eight years old.", "My favorite drink is."):
-            self.assertNotIn(excluded, before_set)
-
-        fake_client = MagicMock()
-        fake_client.collection_exists.return_value = False
-        fake_client.count.return_value = SimpleNamespace(count=0)
-        store = AsrCorrectionRagStore(client=fake_client, embedder=_FakeEmbedder(), enabled=True)
-
-        seeded_first = store.seed_from_file(DEFAULT_RAG_SEED_PATH, if_empty=True)
-        self.assertEqual(seeded_first, len(records))
-        fake_client.upsert.assert_called_once()
-
-        # Idempotent skip when collection already has points
-        fake_client.collection_exists.return_value = True
-        fake_client.count.return_value = SimpleNamespace(count=len(records))
-        seeded_second = store.seed_from_file(DEFAULT_RAG_SEED_PATH, if_empty=True)
-        self.assertEqual(seeded_second, 0)
-        self.assertEqual(fake_client.upsert.call_count, 1)
 
     def test_eres2net_embed_windows_from_audio_matches_embed_batch(self):
         import numpy as np

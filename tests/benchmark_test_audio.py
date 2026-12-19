@@ -35,13 +35,42 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-DEFAULT_GT_PATH = REPO_ROOT / "tests" / "ground_truth_speaking.json"
+DEFAULT_GT_PATH = REPO_ROOT / "tests" / "ielts_speaking_evaluation_summary.json"
 DEFAULT_CACHE_PATH = REPO_ROOT / "tests" / "cache" / "full_pipeline_cache.json"
 
+_DEFAULT_TEACHER_VOICE = "test-audio/data_AI_Speaking/audio_tung_nguoi/teacher.mp3"
+_STUDENT_META: Dict[str, Dict[str, str]] = {
+    "Du": {
+        "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Du 9s.mp3",
+        "profile_name": "Du",
+        "source_doc": "test-audio/data_AI_Speaking/cham_diem/Du.docx",
+    },
+    "Duc": {
+        "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Văn Đức 9s.mp3",
+        "profile_name": "Văn Đức",
+        "source_doc": "test-audio/data_AI_Speaking/cham_diem/Đức.docx",
+    },
+    "Khoa": {
+        "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Khoa 9s.mp3",
+        "profile_name": "Khoa",
+        "source_doc": "test-audio/data_AI_Speaking/cham_diem/Khoa.pdf",
+    },
+    "Sophia": {
+        "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Sophia 9s.mp3",
+        "profile_name": "Nguyễn Thị Trúc Anh",  # Verify unrelated English nickname 'Sophia' is NOT overwritten
+        "source_doc": "test-audio/data_AI_Speaking/cham_diem/Sophia.pdf",
+    },
+    "Vinh": {
+        "student_voice": "test-audio/data_AI_Speaking/audio_tung_nguoi/Công Vinh 9s..mp3",
+        "profile_name": "Công Vinh",
+        "source_doc": "test-audio/data_AI_Speaking/cham_diem/Vinh.pdf",
+    },
+}
 
-def _round_to_half(val: float, lo: float = 1.0, hi: float = 9.0) -> float:
+
+def _round_to_tenth(val: float, lo: float = 1.0, hi: float = 9.0) -> float:
     clamped = max(lo, min(hi, float(val)))
-    return round(clamped * 2.0) / 2.0
+    return round(clamped, 1)
 
 
 def _norm_text(s: str) -> str:
@@ -56,7 +85,44 @@ def _text_similarity(a: str, b: str) -> float:
 
 
 def _load_ground_truth(gt_path: Path, selected_ids: Optional[List[str]]) -> Dict[str, Any]:
-    data = json.loads(gt_path.read_text(encoding="utf-8"))
+    raw = json.loads(gt_path.read_text(encoding="utf-8"))
+    if "teacher_voice" in raw and raw.get("students") and "turns" in raw["students"][0]:
+        data = raw
+    else:
+        students_norm: List[Dict[str, Any]] = []
+        for st in raw.get("students") or []:
+            sname = str(st.get("student_name") or "").strip()
+            meta = _STUDENT_META.get(sname, {})
+            cs = st.get("criteria_scores") or {}
+            fc = round(float(cs.get("FC", 0.0)), 2)
+            lr = round(float(cs.get("LR", 0.0)), 2)
+            gra = round(float(cs.get("GRA", 0.0)), 2)
+            pr = round(float(cs.get("PR", 0.0)), 2)
+            ov = round((fc + lr + gra + pr) / 4.0, 2)
+            turns: List[Dict[str, Any]] = []
+            for se in st.get("sentence_evaluations") or []:
+                sc = se.get("scores") or {}
+                turns.append({
+                    "stt": int(se.get("index", len(turns) + 1)),
+                    "teacher_prompt": str(se.get("question") or "").strip(),
+                    "transcript": str(se.get("student_response") or "").strip(),
+                    "fc": float(sc.get("FC", fc)),
+                    "lr": float(sc.get("LR", lr)),
+                    "gra": float(sc.get("GRA", gra)),
+                    "p": float(sc.get("PR", pr)),
+                })
+            students_norm.append({
+                "id": sname,
+                "name": sname,
+                "profile_name": meta.get("profile_name", sname),
+                "dialogue_audio": f"test-audio/data_AI_Speaking/audio_2_nguoi/{st.get('audio_file', sname + '.mp3')}",
+                "student_voice": meta.get("student_voice", ""),
+                "source_doc": meta.get("source_doc", ""),
+                "summary": {"fc": fc, "lr": lr, "gra": gra, "p": pr, "overall": ov},
+                "turns": turns,
+            })
+        data = {"teacher_voice": _DEFAULT_TEACHER_VOICE, "students": students_norm}
+
     if selected_ids:
         wanted = {s.strip().lower() for s in selected_ids if s.strip()}
         data["students"] = [
@@ -183,17 +249,16 @@ def _align_predicted_turns(
 
 def _build_dialogue_feedback_prompt(dialogue_turns: List[Dict[str, Any]], scores: Dict[str, float]) -> Tuple[str, str]:
     sys_prompt = (
-        "Giám khảo IELTS Speaking. Điểm 4 tiêu chí (PR/FC/LR/GRA) đã có sẵn — KHÔNG chấm lại điểm.\n"
-        "Quy tắc bắt buộc:\n"
-        "- CHỈ phân tích các lượt của Học viên (S), TUYỆT ĐỐI KHÔNG bắt lỗi Giáo viên (T).\n"
-        "- \"turn_index\" phải khớp đúng số thứ tự dòng (1-based) của lượt S có lỗi trong hội thoại; "
-        "\"error_text\" phải trích nguyên văn từ lượt S đó; nếu học viên không mắc lỗi ngữ pháp, để \"grammar_errors\": [].\n"
-        "- \"conversation_summary\": 2-3 câu tiếng Việt cụ thể, bám sát 4 tiêu chí IELTS.\n"
-        "- \"communication_tips\": 2 gợi ý thực tế bằng tiếng Việt.\n"
-        "- \"better_dialogue_expressions\": 1-2 câu mẫu tiếng Anh tự nhiên.\n"
-        "Trả về DUY NHẤT JSON object hợp lệ:\n"
-        "{\"conversation_summary\":\"...\",\"grammar_errors\":[{\"turn_index\":1,\"error_text\":\"...\",\"fix\":\"...\",\"explanation\":\"...\"}],"
-        "\"communication_tips\":[\"...\",\"...\"],\"better_dialogue_expressions\":[\"...\"]}"
+        "Giám khảo IELTS Speaking (điểm PR/FC/LR/GRA đã có sẵn, KHÔNG chấm lại). "
+        "CHỈ đánh giá lượt S (KHÔNG bắt lỗi T). turn_index khớp số dòng (1-based) của S; error_text trích nguyên văn từ S (không lỗi -> []). "
+        "QUY TẮC VĂN NÓI BẮT BUỘC: Đây là bản chép lời NÓI (ASR transcript). TUYỆT ĐỐI KHÔNG bắt lỗi và KHÔNG nhận xét về viết hoa/viết thường, "
+        "dấu câu (dấu chấm, dấu phẩy, dấu chấm hỏi, dấu ba chấm), khoảng trắng, dấu gạch nối đánh vần (S-O-P-H-I-A), hay cách viết số (8 vs eight). "
+        "CHỈ bắt lỗi ngữ pháp văn nói thật sự (thiếu mạo từ/số nhiều/động từ to-be, sai hòa hợp chủ-vị/đại từ, sai từ loại, thiếu chủ ngữ/động từ).\n"
+        "Trả JSON:\n"
+        "{\"conversation_summary\":\"<2-4 câu VI ngắn gọn, khách quan theo 4 tiêu chí IELTS (FC, LR, GRA, PR), tập trung điểm mạnh và lỗi nói thực tế>\","
+        "\"grammar_errors\":[{\"turn_index\":1,\"error_text\":\"...\",\"fix\":\"...\",\"explanation\":\"<ngắn VI>\"}],"
+        "\"communication_tips\":[\"<gợi ý luyện nói VI 1>\",\"<gợi ý luyện nói VI 2>\"],"
+        "\"better_dialogue_expressions\":[\"<câu mẫu EN 1>\",\"<câu mẫu EN 2>\"]}"
     )
     lines = []
     for idx, turn in enumerate(dialogue_turns, start=1):
@@ -204,6 +269,23 @@ def _build_dialogue_feedback_prompt(dialogue_turns: List[Dict[str, Any]], scores
         f"LR={scores['lr']:.1f}, GRA={scores['gra']:.1f}, OV={scores['overall']:.1f}"
     )
     return sys_prompt, "\n".join(lines) + "\n" + score_line
+
+
+_SPOKEN_NUM_WORDS = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14", "fifteen": "15",
+    "sixteen": "16", "seventeen": "17", "eighteen": "18", "nineteen": "19", "twenty": "20",
+}
+_FMT_NITPICK_RE = re.compile(
+    r"(viết\s*hoa|chữ\s*hoa|viết\s*thường|dấu\s*câu|dấu\s*chấm|dấu\s*phẩy|dấu\s*hỏi|dấu\s*chấm\s*than|dấu\s*gạch\s*nối|dấu\s*ba\s*chấm|khoảng\s*trắng|capitaliz|uppercase|lowercase|punctuation|hyphen|question\s*mark|period|full\s*stop|comma)",
+    re.I,
+)
+
+
+def _norm_spoken_cmp(s: str) -> str:
+    toks = re.sub(r"[^a-z0-9'\s]+", " ", (s or "").lower()).split()
+    return " ".join(_SPOKEN_NUM_WORDS.get(t, t) for t in toks)
 
 
 def _run_feedback_check(
@@ -240,15 +322,26 @@ def _run_feedback_check(
     teacher_line_indices = {
         idx for idx, turn in enumerate(dialogue_turns, start=1) if turn.get("role") == "teacher"
     }
+    raw_errors = parsed.get("grammar_errors") or []
     flagged_teacher = [
-        e for e in (parsed.get("grammar_errors") or [])
+        e for e in raw_errors
         if isinstance(e, dict) and e.get("turn_index") in teacher_line_indices
     ]
+    fmt_nitpicks = [
+        e for e in raw_errors
+        if isinstance(e, dict) and (
+            (_norm_spoken_cmp(e.get("error_text", "")) and _norm_spoken_cmp(e.get("error_text", "")) == _norm_spoken_cmp(e.get("fix", "")))
+            or _FMT_NITPICK_RE.search(str(e.get("explanation", "")))
+        )
+    ]
+    summary_fmt_nitpick = bool(_FMT_NITPICK_RE.search(str(parsed.get("conversation_summary", ""))))
     return {
-        "ok": len(missing) == 0 and len(flagged_teacher) == 0,
+        "ok": len(missing) == 0 and len(flagged_teacher) == 0 and len(fmt_nitpicks) == 0 and not summary_fmt_nitpick,
         "missing_keys": missing,
         "flagged_teacher_errors": flagged_teacher,
-        "grammar_errors_count": len(parsed.get("grammar_errors") or []),
+        "formatting_nitpicks": fmt_nitpicks,
+        "summary_has_formatting_nitpick": summary_fmt_nitpick,
+        "grammar_errors_count": len(raw_errors),
         "conversation_summary": parsed.get("conversation_summary", ""),
     }
 
@@ -435,6 +528,7 @@ def _run_full_pipeline_for_students(
                 teacher_embedding=teacher_emb,
                 student_embedding=student_emb,
                 score_teacher=False,
+                student_name=student.get("profile_name") or student.get("name"),
             )
             elapsed = time.perf_counter() - t0
 
@@ -723,7 +817,9 @@ def _format_markdown_report(report: Dict[str, Any], prev_report: Optional[Dict[s
             fc_chk = r["feedback_check"]
             lines.append(
                 f"- **{r['name']}**: ok={fc_chk['ok']} | grammar_errors={fc_chk.get('grammar_errors_count', 0)} | "
-                f"teacher_flagged={len(fc_chk.get('flagged_teacher_errors', []))}"
+                f"teacher_flagged={len(fc_chk.get('flagged_teacher_errors', []))} | "
+                f"fmt_nitpicks={len(fc_chk.get('formatting_nitpicks', []))} | "
+                f"sum_fmt_nitpick={fc_chk.get('summary_has_formatting_nitpick', False)}"
             )
 
     return "\n".join(lines) + "\n"
