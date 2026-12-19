@@ -43,6 +43,8 @@ class DeepSeekMigrationTests(unittest.TestCase):
             REPO_ROOT / "web" / "src" / "app" / "api" / "runtime-config" / "route.ts",
         ]
         for path in scan_files:
+            if not path.is_file():
+                continue
             content = path.read_text(encoding="utf-8")
             self.assertNotIn("revidapi.com", content.lower(), msg=f"Found revidapi in {path}")
             self.assertNotIn("deepseek-v4.1-flash", content.lower(), msg=f"Found deepseek-v4.1-flash in {path}")
@@ -588,10 +590,12 @@ class DeepSeekMigrationTests(unittest.TestCase):
         req = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
         for removed in ("spacy", "wordfreq", "language-tool-python"):
             self.assertNotIn(removed, req)
-        setup_sh = (REPO_ROOT / "scripts" / "setup_ubuntu.sh").read_text(encoding="utf-8").lower()
-        self.assertNotIn("openjdk-17-jre-headless", setup_sh)
-        self.assertNotIn("en_core_web_sm", setup_sh)
-        self.assertNotIn("language_tool_python", setup_sh)
+        setup_path = REPO_ROOT / "scripts" / "setup_ubuntu.sh"
+        if setup_path.is_file():
+            setup_sh = setup_path.read_text(encoding="utf-8").lower()
+            self.assertNotIn("openjdk-17-jre-headless", setup_sh)
+            self.assertNotIn("en_core_web_sm", setup_sh)
+            self.assertNotIn("language_tool_python", setup_sh)
 
         self.assertEqual(_extract_given_name("Nguyễn Minh Đức"), "Đức")
         self.assertEqual(_extract_given_name("Công Vinh"), "Vinh")

@@ -166,6 +166,10 @@ export interface DialogueTurn {
   total_pause_sec?: number;
   speech_wpm?: number;
   pause_annotated?: string;
+  duration_sec?: number;
+  was_edited?: boolean;
+  asr_before?: string;
+  teacher_prompt?: string;
 }
 
 export interface ReviewTurn {
@@ -182,6 +186,7 @@ export interface ReviewTurn {
 
 export interface AssessmentResultJson {
   title?: string;
+  transcript_reviewed?: boolean;
   student?: {
     transcript?: string;
     full_audio?: string;
