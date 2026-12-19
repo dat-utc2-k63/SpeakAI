@@ -116,6 +116,21 @@ def _compute_fbank(wav: np.ndarray, sample_rate: int = SAMPLE_RATE, n_mels: int 
     return fbank.unsqueeze(0)  # (1, num_frames, n_mels)
 
 
+def _compute_full_fbank(wav: np.ndarray, sample_rate: int = SAMPLE_RATE, n_mels: int = 80) -> torch.Tensor:
+    """Compute raw (un-normalized) 80-dim log-Mel filterbank ONCE for the entire recording."""
+    waveform = torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32)).unsqueeze(0)
+    return torchaudio.compliance.kaldi.fbank(
+        waveform,
+        num_mel_bins=n_mels,
+        sample_frequency=sample_rate,
+        frame_length=25.0,
+        frame_shift=10.0,
+        window_type='povey',
+        use_energy=False,
+        dither=0.0,
+    )  # (total_frames, n_mels)
+
+
 class ERes2NetEmbedder:
     """Wrap ModelScope ERes2NetV2 for speaker embeddings.
     
@@ -263,7 +278,8 @@ class ERes2NetEmbedder:
 
         # Chia thành các mini-batch để tránh tràn VRAM với file audio rất dài
         n_mels = fbanks[0].shape[2]
-        BATCH_SIZE = 32
+        use_cuda_amp = str(self.device).startswith("cuda") and torch.cuda.is_available()
+        BATCH_SIZE = 128 if use_cuda_amp else 32
         all_embeddings = [None] * len(audio_list)
         
         for batch_start in range(0, len(fbanks), BATCH_SIZE):
@@ -276,7 +292,11 @@ class ERes2NetEmbedder:
                 padded[j, :fb.shape[1], :] = fb.squeeze(0)
             
             padded = padded.to(self.device)
-            output = self._raw_model(padded)
+            if use_cuda_amp:
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    output = self._raw_model(padded)
+            else:
+                output = self._raw_model(padded)
             
             # Trích xuất embeddings từ output
             if isinstance(output, (tuple, list)):
@@ -301,6 +321,92 @@ class ERes2NetEmbedder:
                     all_embeddings[idx] = self._normalize_vec(embs_np[j])
         
         # Lọc bỏ None (windows quá ngắn)
+        return [e for e in all_embeddings if e is not None]
+
+    @torch.inference_mode()
+    def embed_windows_from_audio(
+        self,
+        full_audio: np.ndarray | torch.Tensor,
+        windows: list,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> list[np.ndarray]:
+        """Compute full-recording fbank once, slice windows + per-window CMVN, and forward with GPU FP16 batches."""
+        if not windows:
+            return []
+        if self._raw_model is None:
+            return self.embed_batch([w.audio for w in windows], sample_rate)
+
+        wav = self._to_wav(full_audio)
+        win_len = max(1, int(round(0.025 * sample_rate)))
+        hop = max(1, int(round(0.010 * sample_rate)))
+        if len(wav) < win_len:
+            return []
+
+        full_fbank = _compute_full_fbank(wav, sample_rate)
+        total_frames = int(full_fbank.shape[0])
+        if total_frames <= 0:
+            return []
+
+        min_samples = int(0.2 * sample_rate)
+        fbanks: list[torch.Tensor] = []
+        valid_indices: list[int] = []
+        for idx, w in enumerate(windows):
+            s0 = max(0, int(getattr(w, "start_sample", 0)))
+            s1 = max(s0, int(getattr(w, "end_sample", len(wav))))
+            if (s1 - s0) < min_samples:
+                continue
+            f_start = min(total_frames - 1, s0 // hop)
+            n_win_frames = max(1, (s1 - s0 - win_len) // hop + 1)
+            f_end = min(total_frames, f_start + n_win_frames)
+            if f_end <= f_start:
+                continue
+            sl = full_fbank[f_start:f_end]
+            sl = sl - sl.mean(dim=0, keepdim=True)
+            fbanks.append(sl)
+            valid_indices.append(idx)
+
+        if not fbanks:
+            return []
+
+        n_mels = int(fbanks[0].shape[1])
+        use_cuda_amp = str(self.device).startswith("cuda") and torch.cuda.is_available()
+        batch_size = 128 if use_cuda_amp else 32
+        all_embeddings: list[np.ndarray | None] = [None] * len(windows)
+
+        for batch_start in range(0, len(fbanks), batch_size):
+            batch_fb = fbanks[batch_start : batch_start + batch_size]
+            batch_idx = valid_indices[batch_start : batch_start + batch_size]
+            batch_max_frames = max(int(fb.shape[0]) for fb in batch_fb)
+            padded = torch.zeros(len(batch_fb), batch_max_frames, n_mels, dtype=torch.float32)
+            for j, fb in enumerate(batch_fb):
+                padded[j, : fb.shape[0], :] = fb
+
+            padded = padded.to(self.device)
+            if use_cuda_amp:
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    output = self._raw_model(padded)
+            else:
+                output = self._raw_model(padded)
+
+            if isinstance(output, (tuple, list)):
+                embs_tensor = output[0]
+            elif isinstance(output, dict):
+                embs_tensor = output.get("embs", output.get("embedding", list(output.values())[0]))
+            else:
+                embs_tensor = output
+
+            embs_np = (
+                embs_tensor.detach().cpu().numpy()
+                if isinstance(embs_tensor, torch.Tensor)
+                else np.array(embs_tensor)
+            )
+            if embs_np.ndim == 1:
+                for orig_i in batch_idx:
+                    all_embeddings[orig_i] = self.embed_direct(windows[orig_i].audio, sample_rate)
+            else:
+                for j, orig_i in enumerate(batch_idx):
+                    all_embeddings[orig_i] = self._normalize_vec(embs_np[j])
+
         return [e for e in all_embeddings if e is not None]
 
     def embed(self, audio: np.ndarray | torch.Tensor, sample_rate: int = SAMPLE_RATE) -> np.ndarray:

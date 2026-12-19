@@ -5,6 +5,7 @@ import {
   Award,
   BookOpen,
   ClipboardCheck,
+  Database,
   FolderKanban,
   GraduationCap,
   Inbox,
@@ -37,6 +38,7 @@ export interface NavItem {
     | 'classroom'
     | 'questionsets'
     | 'assess'
+    | 'dataset'
     | 'practice'
     | 'results'
     | 'profile';
@@ -68,6 +70,7 @@ export function getNavItemsForRole(
       { id: 'users', label: 'Tài khoản', mobileLabel: 'Tài khoản', icon: 'users' },
       { id: 'content', label: 'Bộ đề & Bài làm', mobileLabel: 'Bộ đề', icon: 'content' },
       { id: 'monitoring', label: 'Giám sát chấm điểm', mobileLabel: 'Giám sát', icon: 'assess' },
+      { id: 'asr_dataset', label: 'Dữ liệu Fine-tune ASR', mobileLabel: 'Dataset ASR', icon: 'dataset' },
       { id: 'profile', label: 'Hồ sơ cá nhân', mobileLabel: 'Hồ sơ', icon: 'profile' },
     ];
   }
@@ -117,6 +120,8 @@ function renderNavIcon(icon: NavItem['icon'], cls = 'size-4 shrink-0') {
       return <BookOpen className={cls} />;
     case 'assess':
       return <ClipboardCheck className={cls} />;
+    case 'dataset':
+      return <Database className={cls} />;
     case 'practice':
       return <Mic className={cls} />;
     case 'results':

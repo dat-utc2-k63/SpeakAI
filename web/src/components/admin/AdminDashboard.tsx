@@ -77,6 +77,7 @@ import { PracticeDetailModal } from '@/components/PracticeDetailModal';
 import { ClassroomAnalysisView } from '@/components/ClassroomAnalysisView';
 import { StudentRecordModal } from '@/components/StudentRecordModal';
 import { AdminClassesView } from './AdminClassesView';
+import { AdminAsrDatasetView } from './AdminAsrDatasetView';
 import type {
   AccountStatus,
   Assessment,
@@ -2325,6 +2326,9 @@ export function AdminDashboard({
 
       {/* TAB: CLASSES MANAGEMENT */}
       {activeTab === 'classes' && <AdminClassesView currentUser={currentUser} />}
+
+      {/* TAB: ASR FINE-TUNE DATASET */}
+      {activeTab === 'asr_dataset' && <AdminAsrDatasetView />}
 
       {/* MODAL: Update Scoring Service URL */}
       <Modal

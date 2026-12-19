@@ -18,9 +18,10 @@ import {
   PencilLine,
   Volume2,
 } from 'lucide-react';
+import { WordPronunciationHighlight } from './AiFeedbackBlocks';
 import { Modal } from './ui/Modal';
 import { IeltsCriteriaList, ScoreRingGauge, SkillRadarChart } from './ui/AnalyticsCharts';
-import { fetchSessionDetail, submitTeacherReview } from '@/lib/practice';
+import { calculateBandScore, fetchSessionDetail, submitTeacherReview } from '@/lib/practice';
 import { formatScoreValue, getExamTypeName, getIeltsBandLabel, scoreTextColorClass } from '@/lib/utils';
 import { useToast } from './ToastProvider';
 import type { PracticeSession } from '@/lib/types';
@@ -141,13 +142,29 @@ export function PracticeDetailModal({
 
       {!loading && !error && detail && (() => {
         const totalNum = Number(detail.score_total || 0);
+        const examType = detail.question_set?.exam_type || 'general';
+        const bandInfo = calculateBandScore(totalNum, examType);
         const rawBand = (detail.exam_band || '').trim();
         const isNumericBandDuplicate =
           rawBand !== '' && /^\d+(\.\d+)?\s*\/\s*10$/i.test(rawBand);
         const bandChip =
           rawBand && !isNumericBandDuplicate
             ? rawBand
-            : getIeltsBandLabel(totalNum).band;
+            : bandInfo.band;
+        const levelBadgeClass =
+          examType === 'ielts'
+            ? getIeltsBandLabel(totalNum).badgeClass
+            : totalNum >= 7.0
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+              : totalNum >= 5.0
+                ? 'border-amber-200 bg-amber-50 text-amber-700'
+                : 'border-rose-200 bg-rose-50 text-rose-700';
+        const levelBadgeText =
+          examType === 'ielts'
+            ? getIeltsBandLabel(totalNum).level
+            : isExam
+              ? bandInfo.description
+              : `${bandInfo.band} · ${bandInfo.description}`;
 
         return (
         <div className="space-y-5">
@@ -174,9 +191,9 @@ export function PracticeDetailModal({
                   </span>
                 )}
                 <span
-                  className={`rounded-md border px-2.5 py-0.5 text-xs font-semibold ${getIeltsBandLabel(totalNum).badgeClass}`}
+                  className={`rounded-md border px-2.5 py-0.5 text-xs font-semibold ${levelBadgeClass}`}
                 >
-                  {getIeltsBandLabel(totalNum).level}
+                  {levelBadgeText}
                 </span>
                 {(onPrev || onNext) && (
                   <div className="inline-flex items-center gap-1 ml-1">
@@ -210,7 +227,7 @@ export function PracticeDetailModal({
                   max={9}
                   size={158}
                   strokeWidth={14}
-                  label="IELTS Band / 9.0"
+                  label={examType === 'ielts' ? 'IELTS Band / 9.0' : 'Thang điểm / 9.0'}
                 />
               </div>
 
@@ -374,13 +391,16 @@ export function PracticeDetailModal({
                     </div>
                   </div>
 
-                  {a.transcript && (
+                  {(a.transcript || a.result_json?.dialogue?.turns?.length) && (
                     <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-3">
-                      <div className="mb-1 flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+                      <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-500">
                         <MessageSquareQuote className="h-3.5 w-3.5 text-blue-600" />
-                        Nội dung bạn đã nói:
+                        Nội dung bạn đã nói (nhấn màu theo độ chuẩn âm vị):
                       </div>
-                      <p className="text-sm italic text-slate-800">&ldquo;{a.transcript}&rdquo;</p>
+                      <WordPronunciationHighlight
+                        resultJson={a.result_json}
+                        fallbackTranscript={a.transcript || ''}
+                      />
                     </div>
                   )}
 

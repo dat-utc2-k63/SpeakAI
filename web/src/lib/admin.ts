@@ -510,3 +510,229 @@ export async function adminCleanupDraftAssessments(): Promise<number> {
   return Array.isArray(data) ? data.length : 0;
 }
 
+export interface AsrTrainingSample {
+  id: string;
+  assessment_id: string;
+  assessment_title: string | null;
+  turn_index: number;
+  teacher_id: string | null;
+  teacher_name: string | null;
+  student_name: string | null;
+  role: 'student' | 'teacher';
+  teacher_prompt: string | null;
+  asr_before: string;
+  human_after: string;
+  audio_url: string;
+  full_audio_url: string | null;
+  duration_sec: number;
+  was_edited: boolean;
+  transcript_reviewed: boolean;
+  created_at: string;
+}
+
+export interface AsrDatasetStats {
+  totalSamples: number;
+  reviewedSamples: number;
+  editedCount: number;
+  verifiedUnchangedCount: number;
+  studentCount: number;
+  teacherCount: number;
+  assessmentCount: number;
+  totalDurationSec: number;
+}
+
+export interface AdminAsrDatasetResponse {
+  stats: AsrDatasetStats;
+  items: AsrTrainingSample[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+function normalizeRoleLabel(raw: unknown): 'student' | 'teacher' {
+  const s = String(raw || 'student').trim().toLowerCase();
+  if (s === 't' || s === 'teacher' || s === 'interviewer' || s === 'examiner') {
+    return 'teacher';
+  }
+  return 'student';
+}
+
+export async function fetchAdminAsrDatasetPage({
+  page = 1,
+  pageSize = 15,
+  role = '',
+  reviewedOnly = false,
+  edited = '',
+  fromDate = '',
+  toDate = '',
+  search = '',
+}: {
+  page?: number;
+  pageSize?: number;
+  role?: string;
+  reviewedOnly?: boolean;
+  edited?: string;
+  fromDate?: string;
+  toDate?: string;
+  search?: string;
+} = {}): Promise<AdminAsrDatasetResponse> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
+    .from('assessments')
+    .select('id, teacher_id, student_id, audio_url, created_at, result_json')
+    .eq('saved', true)
+    .order('created_at', { ascending: false })
+    .limit(500);
+  if (error) throw error;
+
+  const rows = (data || []) as Array<{
+    id: string;
+    teacher_id: string | null;
+    student_id: string | null;
+    audio_url: string | null;
+    created_at: string;
+    result_json: AssessmentResultJson | null;
+  }>;
+
+  const profileIds = Array.from(
+    new Set(rows.flatMap((r) => [r.teacher_id, r.student_id]).filter((x): x is string => Boolean(x))),
+  );
+  const nameMap = new Map<string, string>();
+  if (profileIds.length > 0) {
+    const profRes = await client.from('profiles').select('id, full_name').in('id', profileIds);
+    for (const p of (profRes.data || []) as Array<{ id: string; full_name?: string | null }>) {
+      if (p.id && p.full_name) nameMap.set(p.id, p.full_name);
+    }
+  }
+
+  const allTurns: AsrTrainingSample[] = [];
+  const assessmentIds = new Set<string>();
+  let reviewedSamples = 0;
+  let editedCount = 0;
+  let studentCount = 0;
+  let teacherCount = 0;
+  let totalDurationSec = 0;
+
+  for (const a of rows) {
+    const rj = a.result_json;
+    const turns = rj?.dialogue?.turns || rj?.turns || [];
+    const transcriptReviewed = Boolean(rj?.transcript_reviewed);
+    const title = String(rj?.title || 'Hội thoại 1-1');
+    const teacherName = a.teacher_id ? nameMap.get(a.teacher_id) || null : null;
+    const studentName = a.student_id ? nameMap.get(a.student_id) || null : null;
+
+    turns.forEach((turn, idx) => {
+      const text = String(turn?.transcript || '').trim();
+      const audioUrl = String(turn?.audio || '').trim();
+      if (!text || !audioUrl.startsWith('http')) return;
+      const roleNorm = normalizeRoleLabel(turn?.role);
+      const durationSec = Number(turn?.duration_sec || 0);
+      const wasEdited = Boolean(turn?.was_edited);
+      const asrBefore = String(turn?.asr_before || text).trim();
+      const teacherPrompt = turn?.teacher_prompt ? String(turn.teacher_prompt).trim() : null;
+
+      assessmentIds.add(a.id);
+      if (transcriptReviewed) reviewedSamples += 1;
+      if (wasEdited) editedCount += 1;
+      if (roleNorm === 'teacher') teacherCount += 1;
+      else studentCount += 1;
+      totalDurationSec += Number.isFinite(durationSec) ? durationSec : 0;
+
+      allTurns.push({
+        id: `${a.id}#${idx + 1}`,
+        assessment_id: a.id,
+        assessment_title: title,
+        turn_index: idx + 1,
+        teacher_id: a.teacher_id,
+        teacher_name: teacherName,
+        student_name: studentName,
+        role: roleNorm,
+        teacher_prompt: teacherPrompt,
+        asr_before: asrBefore,
+        human_after: text,
+        audio_url: audioUrl,
+        full_audio_url: a.audio_url || null,
+        duration_sec: Number.isFinite(durationSec) ? durationSec : 0,
+        was_edited: wasEdited,
+        transcript_reviewed: transcriptReviewed,
+        created_at: a.created_at,
+      });
+    });
+  }
+
+  const term = search.trim().toLowerCase();
+  const fromTs = fromDate ? new Date(`${fromDate}T00:00:00`).getTime() : null;
+  const toTs = toDate ? new Date(`${toDate}T23:59:59.999`).getTime() : null;
+
+  const filtered = allTurns.filter((item) => {
+    if (role && item.role !== role) return false;
+    if (reviewedOnly && !item.transcript_reviewed) return false;
+    if (edited === 'true' && !item.was_edited) return false;
+    if (edited === 'false' && item.was_edited) return false;
+    const itemTs = new Date(item.created_at).getTime();
+    if (fromTs !== null && !Number.isNaN(fromTs) && itemTs < fromTs) return false;
+    if (toTs !== null && !Number.isNaN(toTs) && itemTs > toTs) return false;
+    if (term) {
+      const hay = [
+        item.human_after,
+        item.asr_before,
+        item.student_name || '',
+        item.teacher_prompt || '',
+        item.assessment_title || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(term)) return false;
+    }
+    return true;
+  });
+
+  const safeSize = Math.max(1, Math.min(50, pageSize));
+  const safePage = Math.max(1, page);
+  const start = (safePage - 1) * safeSize;
+  const items = filtered.slice(start, start + safeSize);
+
+  return {
+    stats: {
+      totalSamples: allTurns.length,
+      reviewedSamples,
+      editedCount,
+      verifiedUnchangedCount: allTurns.length - editedCount,
+      studentCount,
+      teacherCount,
+      assessmentCount: assessmentIds.size,
+      totalDurationSec,
+    },
+    items,
+    total: filtered.length,
+    page: safePage,
+    pageSize: safeSize,
+  };
+}
+
+export function buildAdminAsrExportUrl({
+  role = 'all',
+  reviewedOnly = false,
+  onlyEdited = false,
+  includeFullAudio = false,
+  fromDate = '',
+  toDate = '',
+}: {
+  role?: 'all' | 'student' | 'teacher';
+  reviewedOnly?: boolean;
+  onlyEdited?: boolean;
+  includeFullAudio?: boolean;
+  fromDate?: string;
+  toDate?: string;
+} = {}): string {
+  const params = new URLSearchParams({
+    role,
+    reviewedOnly: String(reviewedOnly),
+    onlyEdited: String(onlyEdited),
+    includeFullAudio: String(includeFullAudio),
+  });
+  if (fromDate) params.set('fromDate', fromDate);
+  if (toDate) params.set('toDate', toDate);
+  return `/api/admin/asr-dataset/export?${params.toString()}`;
+}
+

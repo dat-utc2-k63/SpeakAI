@@ -88,3 +88,6 @@ scripts/
 .agent/
 test-audio/
 tests/cache/
+backups/
+whisper_data/
+kaggle training/

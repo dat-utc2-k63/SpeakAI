@@ -380,7 +380,12 @@ class AsrErrorCorrector:
         self.endpoint = self.endpoint or "https://api.deepseek.com/chat/completions"
         self.model = self.model or "deepseek-flash"
 
-    def correct_turns(self, turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def correct_turns(
+        self,
+        turns: List[Dict[str, Any]],
+        *,
+        student_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """Correct an entire dialogue timeline (or turn sequence) in one API call without hardcoded bias."""
         if not turns:
             return []
@@ -439,6 +444,16 @@ class AsrErrorCorrector:
                 return results
             system_prompt = SEQUENCE_SYSTEM_PROMPT
             user_content = json.dumps(items_payload, ensure_ascii=False, separators=(",", ":"))
+
+        clean_name = " ".join(str(student_name or "").split()).strip()
+        if clean_name:
+            name_guard = (
+                f"\n- Optional registered student profile name: \"{clean_name}\". "
+                "Use this ONLY on a name-introduction or name-spelling turn AND ONLY if the ASR output is "
+                "phonetically similar to this name OR matches the student's own letter-by-letter spelling. "
+                "NEVER overwrite a clearly spoken unrelated English nickname (e.g. if the student says 'Sophia' and spells 'S-O-P-H-I-A', keep 'Sophia')."
+            )
+            system_prompt = f"{system_prompt}{name_guard}"
 
         # Precompute question-group scoping and per-turn student number tokens for deterministic guards
         turn_groups: List[int] = []

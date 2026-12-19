@@ -1,0 +1,906 @@
+{
+  "metadata": {
+    "assessment_type": "IELTS Speaking",
+    "rounding_rule": "Chính xác (không làm tròn 0.5)",
+    "total_students": 5,
+    "criteria": [
+      "FC (Fluency and Coherence)",
+      "LR (Lexical Resource)",
+      "GRA (Grammatical Range and Accuracy)",
+      "PR (Pronunciation)"
+    ]
+  },
+  "summary_ranking": [
+    {
+      "student_name": "Du",
+      "overall_band_score": 4.2125,
+      "FC": 4.2,
+      "LR": 4.1,
+      "GRA": 4.15,
+      "PR": 4.4
+    },
+    {
+      "student_name": "Sophia",
+      "overall_band_score": 3.7625,
+      "FC": 3.8,
+      "LR": 3.4,
+      "GRA": 3.5,
+      "PR": 4.35
+    },
+    {
+      "student_name": "Khoa",
+      "overall_band_score": 3.75,
+      "FC": 3.95,
+      "LR": 3.45,
+      "GRA": 3.65,
+      "PR": 3.95
+    },
+    {
+      "student_name": "Vinh",
+      "overall_band_score": 3.575,
+      "FC": 3.6,
+      "LR": 3.4,
+      "GRA": 3.45,
+      "PR": 3.85
+    },
+    {
+      "student_name": "Duc",
+      "overall_band_score": 3.5625,
+      "FC": 3.45,
+      "LR": 3.65,
+      "GRA": 3.4,
+      "PR": 3.75
+    }
+  ],
+  "students": [
+    {
+      "student_name": "Sophia",
+      "audio_file": "Sophia.mp3",
+      "criteria_scores": {
+        "FC": 3.8,
+        "LR": 3.4,
+        "GRA": 3.5,
+        "PR": 4.35
+      },
+      "overall_feedback": {
+        "FC": "Phản xạ nhanh với câu hỏi quen thuộc, có kỹ năng hỏi lại để làm rõ thông tin ('Fruit or food?'). Tuy nhiên câu trả lời rất ngắn, không mở rộng ý, chỉ dùng 1 từ nối (because) và ngập ngừng khoảng 3 giây khi gặp câu hỏi Why.",
+        "LR": "Từ vựng ở mức cơ bản (trình độ A1/Starters) về gia đình, màu sắc, đồ ăn, con vật. Lặp lại cấu trúc 'My favorite ... is ...' 6 lần liên tiếp, chưa có khả năng diễn đạt lại (paraphrase).",
+        "GRA": "Chủ yếu dùng câu đơn ở thì hiện tại đơn; chỉ có 1 câu phức với because ở câu cuối. Mắc lỗi cơ bản về mạo từ/số nhiều (is cat, is sausage), lỗi hòa hợp đại từ (cats ... it's) và lỗi từ loại (weather is snowy).",
+        "PR": "Điểm mạnh nhất: giọng to, rõ, dễ nghe. Tuy nhiên còn rơi âm cuối (sausage, cute), lỗi âm /ð/ thành /d/ (there, brother, weather), cụm phụ âm /dr/ (drink) và ngữ điệu còn khá đều."
+      },
+      "sentence_evaluations": [
+        {
+          "index": 1,
+          "question": "Hi, what's your name?",
+          "student_response": "My name is Sophia.",
+          "scores": {
+            "FC": 4.5,
+            "LR": 3.0,
+            "GRA": 4.0,
+            "PR": 5.0,
+            "average": 4.125
+          },
+          "comment": "Phản xạ nhanh, phát âm rõ ràng, đúng ngữ pháp câu đơn cơ bản."
+        },
+        {
+          "index": 2,
+          "question": "How do you spell your name?",
+          "student_response": "S - O - P - H - I - A.",
+          "scores": {
+            "FC": 4.5,
+            "LR": 3.0,
+            "GRA": 3.0,
+            "PR": 4.5,
+            "average": 3.75
+          },
+          "comment": "Đánh vần đúng, nhịp đều; riêng chữ 'H' phát âm hơi thiếu âm bật cuối /tʃ/."
+        },
+        {
+          "index": 3,
+          "question": "How many people are there in your family, Sophia?",
+          "student_response": "There are four people in my family.",
+          "scores": {
+            "FC": 4.5,
+            "LR": 3.5,
+            "GRA": 4.5,
+            "PR": 4.2,
+            "average": 4.175
+          },
+          "comment": "Dùng đúng cấu trúc 'There are + số nhiều'. Lỗi phát âm: 'There' bị mất âm /ð/, nghe gần giống /d/."
+        },
+        {
+          "index": 4,
+          "question": "And who are they?",
+          "student_response": "My mom, my dad, my baby brother and me.",
+          "scores": {
+            "FC": 4.5,
+            "LR": 3.8,
+            "GRA": 3.5,
+            "PR": 4.5,
+            "average": 4.075
+          },
+          "comment": "Liệt kê trôi chảy, dùng được cụm 'baby brother', bật tốt âm cuối 'dad'. Chưa phải câu hoàn chỉnh; âm /ð/ trong 'brother' hơi cứng."
+        },
+        {
+          "index": 5,
+          "question": "What is your favorite fruit?",
+          "student_response": "Fruit or food? ... My favorite fruit is coconut.",
+          "scores": {
+            "FC": 5.0,
+            "LR": 4.0,
+            "GRA": 4.0,
+            "PR": 4.8,
+            "average": 4.45
+          },
+          "comment": "Câu tốt nhất bài. Biết chủ động hỏi lại để xác nhận từ khóa, phân biệt rõ fruit/food, phát âm từ 'coconut' chuẩn và có âm cuối /t/."
+        },
+        {
+          "index": 6,
+          "question": "What is your favorite food?",
+          "student_response": "My favorite food is sausage.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.5,
+            "GRA": 3.8,
+            "PR": 3.5,
+            "average": 3.75
+          },
+          "comment": "Lỗi phát âm nặng nhất: từ 'sausage' bị mất âm cuối /dʒ/, nghe thành 'so-si' dễ gây nhầm lẫn. Về ngữ pháp, nên dùng số nhiều (sausages)."
+        },
+        {
+          "index": 7,
+          "question": "What is your favorite drinks?",
+          "student_response": "My favorite drink is orange juice.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.8,
+            "GRA": 4.0,
+            "PR": 3.8,
+            "average": 3.95
+          },
+          "comment": "Đúng ngữ pháp, dùng được cụm danh từ ghép. Lỗi phát âm: 'drink' bị biến âm /dr/ thành /tʃr/ hoặc /tr/; 'orange' hơi nuốt âm cuối /dʒ/."
+        },
+        {
+          "index": 8,
+          "question": "What is your favorite color?",
+          "student_response": "My favorite color is pink.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.2,
+            "GRA": 4.0,
+            "PR": 5.0,
+            "average": 4.1
+          },
+          "comment": "Phát âm rất chuẩn, bật rõ âm cuối /k/ ở 'pink'. Tuy nhiên câu ngắn và tiếp tục lặp mẫu câu cũ."
+        },
+        {
+          "index": 9,
+          "question": "What is your favorite weather?",
+          "student_response": "My favorite weather is snowy.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.8,
+            "GRA": 3.5,
+            "PR": 4.4,
+            "average": 3.975
+          },
+          "comment": "Phát âm rõ, dùng được tính từ 'snowy'. Lỗi ngữ pháp/từ loại: đặt tính từ sau 'is' không tự nhiên (nên nói 'snowy weather' hoặc 'I like it when it's snowy')."
+        },
+        {
+          "index": 10,
+          "question": "What is your favorite animals?",
+          "student_response": "My favorite animal is cat.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.2,
+            "GRA": 3.3,
+            "PR": 4.6,
+            "average": 3.825
+          },
+          "comment": "Phát âm rõ âm cuối /t/ ở 'cat'. Lỗi ngữ pháp cơ bản: thiếu mạo từ hoặc dạng số nhiều (đúng phải là 'cats' hoặc 'the cat')."
+        },
+        {
+          "index": 11,
+          "question": "Why do you like cat, Sophia?",
+          "student_response": "I like cats because... it's cute and small.",
+          "scores": {
+            "FC": 3.8,
+            "LR": 3.8,
+            "GRA": 3.8,
+            "PR": 4.0,
+            "average": 3.85
+          },
+          "comment": "Có nỗ lực dùng câu phức với 'because' và tính từ miêu tả (cute, small), nhưng ngập ngừng ~3 giây. Mắc lỗi hòa hợp số ít/số nhiều ('cats' đi với 'it's' thay vì 'they're') và rơi âm cuối /t/ ở 'cute'."
+        }
+      ],
+      "improvement_recommendations": [
+        "Đa dạng hóa cách mở đầu câu thay vì lặp lại 'My favorite X is Y'.",
+        "Tập mở rộng thêm 1 vế câu sau mỗi câu trả lời ngắn.",
+        "Luyện âm cuối (sausage, cute), âm /ð/ (there, brother, weather) và cụm /dr/ (drink).",
+        "Chỉnh lỗi ngữ pháp về danh từ số nhiều và hòa hợp đại từ (cats - they're)."
+      ],
+      "overall_band_score": 3.7625
+    },
+    {
+      "student_name": "Du",
+      "audio_file": "Du.mp3",
+      "criteria_scores": {
+        "FC": 4.2,
+        "LR": 4.1,
+        "GRA": 4.15,
+        "PR": 4.4
+      },
+      "overall_feedback": {
+        "FC": "Tự tin, tốc độ nói tự nhiên, phản xạ tốt ở phần lớn câu hỏi và có khả năng tự sửa lỗi ('I like... My favorite weather is sunny'). Còn ngập ngừng ở một vài câu (apple, Coca-Cola, turquoise) và chưa mở rộng câu trả lời ở phần đầu.",
+        "LR": "Tốt nhất trong nhóm 5 học viên: sử dụng được từ vựng vượt mức cơ bản như 'turquoise' (màu xanh ngọc), 'the blue whale' (cá voi xanh), 'the other animals'. Tuy nhiên vẫn lặp mẫu 'My favorite ... is ...' nhiều lần.",
+        "GRA": "Kiểm soát tốt câu đơn và thể hiện được cấu trúc so sánh hơn phức tạp hơn ở câu cuối ('bigger than the other animals'), dùng đúng mạo từ 'the' với 'the blue whale'. Vẫn còn lỗi nhỏ như thiếu mạo từ/số nhiều ở 'apple' và dùng tính từ 'sunny' sau 'is'.",
+        "PR": "Giọng rõ ràng, ngữ điệu tự nhiên và giàu năng lượng. Cần khắc phục lỗi phát âm âm /θ/ thành /f/ trong 'three' (nghe như 'free') và luyện phát âm mượt hơn với từ đa âm tiết khó như 'turquoise'."
+      },
+      "sentence_evaluations": [
+        {
+          "index": 1,
+          "question": "Hello, what's your name?",
+          "student_response": "My name is Du.",
+          "scores": {
+            "FC": 4.5,
+            "LR": 3.0,
+            "GRA": 4.0,
+            "PR": 4.5,
+            "average": 4.0
+          },
+          "comment": "Trả lời nhanh, rõ ràng, đúng ngữ pháp câu đơn."
+        },
+        {
+          "index": 2,
+          "question": "How do you spell your name, Du?",
+          "student_response": "D - U.",
+          "scores": {
+            "FC": 4.5,
+            "LR": 3.0,
+            "GRA": 3.0,
+            "PR": 4.8,
+            "average": 3.825
+          },
+          "comment": "Đánh vần chính xác, giọng to rõ, tự tin."
+        },
+        {
+          "index": 3,
+          "question": "How many people are there in your family?",
+          "student_response": "There are three people in my family.",
+          "scores": {
+            "FC": 4.5,
+            "LR": 3.5,
+            "GRA": 4.5,
+            "PR": 3.8,
+            "average": 4.075
+          },
+          "comment": "Đúng cấu trúc 'There are + số nhiều'. Lỗi phát âm: 'three' bị đọc thành 'free' (/θ/ -> /f/)."
+        },
+        {
+          "index": 4,
+          "question": "And who are they?",
+          "student_response": "My mom, my dad, and me.",
+          "scores": {
+            "FC": 4.5,
+            "LR": 3.5,
+            "GRA": 3.5,
+            "PR": 4.6,
+            "average": 4.025
+          },
+          "comment": "Liệt kê trôi chảy, bật âm cuối 'dad' tốt, ngữ điệu tự nhiên. Chưa phải câu đầy đủ chủ-vị."
+        },
+        {
+          "index": 5,
+          "question": "What is your favorite fruit?",
+          "student_response": "My favorite food is... fruit is apple.",
+          "scores": {
+            "FC": 3.6,
+            "LR": 3.5,
+            "GRA": 3.4,
+            "PR": 4.2,
+            "average": 3.675
+          },
+          "comment": "Nhầm 'fruit' sang 'food', tự sửa sau khi giáo viên nhắc và ngập ngừng trước 'apple'. Thiếu mạo từ/số nhiều (nên dùng 'apples')."
+        },
+        {
+          "index": 6,
+          "question": "So what is your favorite food?",
+          "student_response": "My favorite food is pizza.",
+          "scores": {
+            "FC": 4.5,
+            "LR": 3.5,
+            "GRA": 4.0,
+            "PR": 4.6,
+            "average": 4.15
+          },
+          "comment": "Phản xạ nhanh, phát âm từ 'pizza' rõ và chuẩn."
+        },
+        {
+          "index": 7,
+          "question": "What is your favorite drinks?",
+          "student_response": "My favorite drink is... Coca-Cola.",
+          "scores": {
+            "FC": 3.8,
+            "LR": 3.5,
+            "GRA": 4.0,
+            "PR": 4.5,
+            "average": 3.95
+          },
+          "comment": "Ngập ngừng khoảng 2 giây để nghĩ từ; phát âm 'drink' và 'Coca-Cola' rõ ràng."
+        },
+        {
+          "index": 8,
+          "question": "What color do you like?",
+          "student_response": "I like tur- turco- turquoise.",
+          "scores": {
+            "FC": 3.5,
+            "LR": 5.0,
+            "GRA": 4.0,
+            "PR": 3.5,
+            "average": 4.0
+          },
+          "comment": "Điểm sáng về từ vựng ('turquoise' - mức B1/B2), nhưng bị vấp và khó phát âm trôi chảy từ này."
+        },
+        {
+          "index": 9,
+          "question": "What is your favorite weather?",
+          "student_response": "I like... My favorite weather is sunny.",
+          "scores": {
+            "FC": 4.0,
+            "LR": 3.6,
+            "GRA": 3.5,
+            "PR": 4.5,
+            "average": 3.9
+          },
+          "comment": "Có khả năng tự sửa cấu trúc câu, phát âm rõ. Lỗi nhỏ về từ loại: nên dùng 'sunny weather' thay vì chỉ 'sunny' sau 'is'."
+        },
+        {
+          "index": 10,
+          "question": "What is your favorite animals?",
+          "student_response": "My favorite animal is the blue whale.",
+          "scores": {
+            "FC": 4.6,
+            "LR": 4.8,
+            "GRA": 4.8,
+            "PR": 4.7,
+            "average": 4.725
+          },
+          "comment": "Câu trả lời rất tốt: dùng danh từ ghép cụ thể 'blue whale' kèm đúng mạo từ 'the', phát âm chuẩn."
+        },
+        {
+          "index": 11,
+          "question": "Why do you like blue whale?",
+          "student_response": "Because it's bigger than the other animals... at once.",
+          "scores": {
+            "FC": 4.3,
+            "LR": 4.5,
+            "GRA": 4.8,
+            "PR": 4.5,
+            "average": 4.525
+          },
+          "comment": "Dùng tốt cấu trúc so sánh hơn ('bigger than the other animals'). Cụm 'at once' thêm vào cuối hơi thiếu tự nhiên và ngắt nhẹ."
+        }
+      ],
+      "improvement_recommendations": [
+        "Tập phát triển câu trả lời dài hơn (2-3 câu) cho các câu hỏi yêu thích thay vì dừng ở 1 câu ngắn.",
+        "Sửa lỗi phát âm âm /θ/ trong 'three' (tránh đọc thành 'free') và luyện phát âm từ dài như 'turquoise'.",
+        "Tránh dùng tính từ đơn lẻ sau 'My favorite weather is...' (đổi sang 'sunny weather')."
+      ],
+      "overall_band_score": 4.2125
+    },
+    {
+      "student_name": "Duc",
+      "audio_file": "Duc.mp3",
+      "criteria_scores": {
+        "FC": 3.45,
+        "LR": 3.65,
+        "GRA": 3.4,
+        "PR": 3.75
+      },
+      "overall_feedback": {
+        "FC": "Còn ngập ngừng khá nhiều, tốc độ nói chậm và ngắt quãng giữa các từ. Cần giáo viên gợi ý cấu trúc ở câu hỏi về gia đình và nhắc lại câu hỏi đánh vần tên.",
+        "LR": "Có một số từ vựng nổi bật hơn mặt bằng cơ bản như 'strawberry', 'mantis' (bọ ngựa), 'insects' (côn trùng). Tuy nhiên vốn từ chức năng còn hạn chế, dùng từ không chính xác như 'Coca' thay vì 'Coke/Coca-Cola'.",
+        "GRA": "Phụ thuộc nhiều vào mẫu câu ngắn; sai cấu trúc cơ bản ở đầu bài ('It's three', 'It... mother, father'), thiếu mạo từ/số nhiều ('strawberry', 'mantis'), dùng tính từ sau 'like' ('I like snowy'). Điểm cộng là dùng đúng đại từ số nhiều 'they' và động từ khuyết thiếu 'can' ở câu cuối.",
+        "PR": "Lỗi hệ thống dễ nhận thấy nhất là đọc từ 'is' thành 'it' (mất âm /z/). Ngoài ra còn lỗi mất âm /r/ trong 'green' (thành 'geen'), âm /θ/ thành /t/ trong 'three' (thành 'tree') và lẫn âm cuối ở 'fish'."
+      },
+      "sentence_evaluations": [
+        {
+          "index": 1,
+          "question": "Hi, what's your name?",
+          "student_response": "My name is Duc.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.0,
+            "GRA": 4.0,
+            "PR": 3.8,
+            "average": 3.75
+          },
+          "comment": "Trả lời nhanh, đúng ngữ pháp. Từ 'is' bị phát âm gần giống 'it'."
+        },
+        {
+          "index": 2,
+          "question": "How do you spell your name?",
+          "student_response": "D - U - C.",
+          "scores": {
+            "FC": 3.6,
+            "LR": 3.0,
+            "GRA": 3.0,
+            "PR": 4.2,
+            "average": 3.45
+          },
+          "comment": "Cần giáo viên lặp lại câu hỏi mới trả lời; đánh vần đúng và rõ."
+        },
+        {
+          "index": 3,
+          "question": "How many people are there in your family?",
+          "student_response": "Uh... it's three. Three. There are three people... in my family.",
+          "scores": {
+            "FC": 2.8,
+            "LR": 3.2,
+            "GRA": 2.8,
+            "PR": 3.5,
+            "average": 3.075
+          },
+          "comment": "Ngập ngừng, dùng sai cấu trúc ban đầu ('it's three'), phải có giáo viên mớm lời ('There are', 'in'). Từ 'three' bị đọc thành 'tree'."
+        },
+        {
+          "index": 4,
+          "question": "And who are they?",
+          "student_response": "It... uh... mother, father and me.",
+          "scores": {
+            "FC": 3.0,
+            "LR": 3.3,
+            "GRA": 2.8,
+            "PR": 3.6,
+            "average": 3.175
+          },
+          "comment": "Ngập ngừng lâu, mở đầu sai với 'It', thiếu tính từ sở hữu 'my'. Âm /ð/ trong 'mother, father' còn cứng."
+        },
+        {
+          "index": 5,
+          "question": "What is your favorite fruit?",
+          "student_response": "My favorite fruit is strawberry.",
+          "scores": {
+            "FC": 3.5,
+            "LR": 3.8,
+            "GRA": 3.4,
+            "PR": 3.8,
+            "average": 3.625
+          },
+          "comment": "Ngắt nhịp rời rạc giữa các từ, 'is' đọc thành 'it', thiếu số nhiều (strawberries), nhưng phát âm 'strawberry' khá rõ."
+        },
+        {
+          "index": 6,
+          "question": "What is your favorite food?",
+          "student_response": "My favorite food is... uh... My favorite food is fish.",
+          "scores": {
+            "FC": 3.2,
+            "LR": 3.5,
+            "GRA": 3.8,
+            "PR": 3.5,
+            "average": 3.5
+          },
+          "comment": "Ngập ngừng và phải lặp lại cả vế đầu. Từ 'fish' phát âm chưa rõ âm đầu /f/ và âm cuối /ʃ/."
+        },
+        {
+          "index": 7,
+          "question": "What is your favorite drinks?",
+          "student_response": "My favorite drink is Coca.",
+          "scores": {
+            "FC": 3.8,
+            "LR": 3.2,
+            "GRA": 3.8,
+            "PR": 3.7,
+            "average": 3.625
+          },
+          "comment": "Trả lời tương đối trôi chảy nhưng dùng từ 'Coca' chưa tự nhiên trong tiếng Anh (nên dùng Coke/Coca-Cola); 'is' vẫn đọc thành 'it'."
+        },
+        {
+          "index": 8,
+          "question": "What color do you like?",
+          "student_response": "I like green.",
+          "scores": {
+            "FC": 4.0,
+            "LR": 3.2,
+            "GRA": 4.0,
+            "PR": 3.4,
+            "average": 3.65
+          },
+          "comment": "Phản xạ nhanh, đúng ngữ pháp. Lỗi phát âm: mất âm /r/ trong 'green', nghe thành 'geen'."
+        },
+        {
+          "index": 9,
+          "question": "What weather do you like?",
+          "student_response": "I like snowy.",
+          "scores": {
+            "FC": 4.0,
+            "LR": 3.5,
+            "GRA": 3.2,
+            "PR": 4.2,
+            "average": 3.725
+          },
+          "comment": "Phát âm rõ ràng nhưng sai từ loại (đặt tính từ 'snowy' trực tiếp sau 'like', nên nói 'snowy weather' hoặc 'snow')."
+        },
+        {
+          "index": 10,
+          "question": "What is your favorite animals?",
+          "student_response": "My favorite animal is mantis.",
+          "scores": {
+            "FC": 4.0,
+            "LR": 4.5,
+            "GRA": 3.4,
+            "PR": 4.0,
+            "average": 3.975
+          },
+          "comment": "Từ vựng rất hay ('mantis' - bọ ngựa). Thiếu mạo từ/số nhiều và vẫn đọc 'is' thành 'it'."
+        },
+        {
+          "index": 11,
+          "question": "Why do you like mantis?",
+          "student_response": "Because... they... they can eat insects.",
+          "scores": {
+            "FC": 3.6,
+            "LR": 4.2,
+            "GRA": 4.2,
+            "PR": 3.8,
+            "average": 3.95
+          },
+          "comment": "Điểm cộng lớn: biết dùng đại từ số nhiều 'they', động từ khuyết thiếu 'can' và từ vựng 'insects'. Còn ngập ngừng nhẹ và lặp từ 'they'."
+        }
+      ],
+      "improvement_recommendations": [
+        "Sửa lỗi hệ thống phát âm 'is' (/ɪz/) thành 'it', đồng thời luyện âm /r/ trong cụm phụ âm (green) và âm /θ/ (three).",
+        "Luyện phản xạ trả lời thành câu hoàn chỉnh với 'There are...' mà không cần giáo viên gợi ý.",
+        "Củng cố quy tắc danh từ đếm được số nhiều (strawberries, mantises) và không đặt tính từ đứng một mình sau 'like'."
+      ],
+      "overall_band_score": 3.5625
+    },
+    {
+      "student_name": "Khoa",
+      "audio_file": "Khoa.mp3",
+      "criteria_scores": {
+        "FC": 3.95,
+        "LR": 3.45,
+        "GRA": 3.65,
+        "PR": 3.95
+      },
+      "overall_feedback": {
+        "FC": "Nhịp nói đều đặn, lịch sự, tự chủ hoàn toàn mà không cần giáo viên mớm lời. Phản xạ rất nhanh ở câu hỏi 'Why' cuối bài. Hạn chế là câu trả lời ngắn, thiếu mở rộng ý và vấp khi đánh vần tên.",
+        "LR": "Từ vựng cơ bản, đủ dùng cho các chủ đề quen thuộc (có thêm 'grandma', 'aunt', 'rice and meat', 'very cute'). Lặp lại cấu trúc 'My favorite ... is ...' 6 lần liên tiếp, chưa có sự đa dạng từ vựng.",
+        "GRA": "Kiểm soát khá tốt câu đơn và danh từ không đếm được ('rice and meat'), dùng được trạng từ chỉ mức độ ('very cute'). Còn lỗi cơ bản về thiếu mạo từ/số nhiều ('is cat') và dùng tính từ sau 'is' ('weather is windy').",
+        "PR": "Giọng nhẹ nhàng, dễ nghe ở phần lớn câu trả lời. Tuy nhiên có lỗi phát âm rất mờ ở câu về trái cây (từ 'grapes' nghe không rõ), lỗi đọc nhầm bảng chữ cái khi đánh vần tên và biến âm nhẹ ở 'drink'."
+      },
+      "sentence_evaluations": [
+        {
+          "index": 1,
+          "question": "Hi, what's your name?",
+          "student_response": "My name is Khoa.",
+          "scores": {
+            "FC": 4.3,
+            "LR": 3.0,
+            "GRA": 4.0,
+            "PR": 4.3,
+            "average": 3.9
+          },
+          "comment": "Trả lời rõ ràng, tự nhiên, đúng ngữ pháp."
+        },
+        {
+          "index": 2,
+          "question": "How do you spell your name?",
+          "student_response": "K - H - A... A - O - A.",
+          "scores": {
+            "FC": 3.2,
+            "LR": 2.8,
+            "GRA": 3.0,
+            "PR": 3.5,
+            "average": 3.125
+          },
+          "comment": "Bị lúng túng và đánh vần sai tên của mình (thừa chữ A)."
+        },
+        {
+          "index": 3,
+          "question": "How many people are there in your family?",
+          "student_response": "There are five people in my house.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.6,
+            "GRA": 4.5,
+            "PR": 4.0,
+            "average": 4.075
+          },
+          "comment": "Đúng ngữ pháp 'There are + số nhiều', linh hoạt đổi 'family' sang 'house'. Âm /ð/ trong 'there' hơi nhẹ."
+        },
+        {
+          "index": 4,
+          "question": "Who are they?",
+          "student_response": "My sister, my mother, my grandma, my aunt and me.",
+          "scores": {
+            "FC": 4.3,
+            "LR": 4.0,
+            "GRA": 3.5,
+            "PR": 4.2,
+            "average": 4.0
+          },
+          "comment": "Vốn từ về gia đình tốt (grandma, aunt), liệt kê trôi chảy, rõ ràng. Chưa phải câu đầy đủ chủ-vị."
+        },
+        {
+          "index": 5,
+          "question": "What is your favorite fruit?",
+          "student_response": "My favorite fruit is... grapes.",
+          "scores": {
+            "FC": 3.5,
+            "LR": 3.5,
+            "GRA": 3.8,
+            "PR": 3.0,
+            "average": 3.45
+          },
+          "comment": "Ngập ngừng và phát âm từ tên trái cây ('grapes') rất mờ, dễ nghe nhầm sang từ khác."
+        },
+        {
+          "index": 6,
+          "question": "What is your favorite food?",
+          "student_response": "My favorite food is... rice and meat.",
+          "scores": {
+            "FC": 3.8,
+            "LR": 3.6,
+            "GRA": 4.2,
+            "PR": 4.2,
+            "average": 3.95
+          },
+          "comment": "Ngắt nhẹ trước khi nêu tên món ăn; dùng đúng danh từ không đếm được và phát âm rõ."
+        },
+        {
+          "index": 7,
+          "question": "What is your favorite drinks?",
+          "student_response": "My favorite drink is orange juice.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.8,
+            "GRA": 3.8,
+            "PR": 3.8,
+            "average": 3.9
+          },
+          "comment": "Trôi chảy, dùng đúng cụm danh từ. Cụm phụ âm /dr/ trong 'drink' chưa rõ."
+        },
+        {
+          "index": 8,
+          "question": "What is your favorite color?",
+          "student_response": "My favorite color is red.",
+          "scores": {
+            "FC": 4.3,
+            "LR": 3.2,
+            "GRA": 4.0,
+            "PR": 4.4,
+            "average": 3.975
+          },
+          "comment": "Nhanh, rõ ràng, có âm cuối /d/ ở 'red'. Lặp lại cấu trúc cũ."
+        },
+        {
+          "index": 9,
+          "question": "What is your favorite weather?",
+          "student_response": "My favorite weather is windy.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.6,
+            "GRA": 3.5,
+            "PR": 4.1,
+            "average": 3.85
+          },
+          "comment": "Phát âm tốt, phản xạ nhanh. Lỗi nhỏ về từ loại: nên dùng 'windy weather' thay vì 'windy'."
+        },
+        {
+          "index": 10,
+          "question": "What is your favorite animals?",
+          "student_response": "My favorite animal is cat.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.2,
+            "GRA": 3.3,
+            "PR": 4.3,
+            "average": 3.75
+          },
+          "comment": "Phát âm rõ nhưng thiếu mạo từ hoặc số nhiều (đúng phải là 'cats' hoặc 'the cat')."
+        },
+        {
+          "index": 11,
+          "question": "Why do you like cat?",
+          "student_response": "Because it's very cute.",
+          "scores": {
+            "FC": 4.4,
+            "LR": 3.6,
+            "GRA": 4.0,
+            "PR": 4.2,
+            "average": 4.05
+          },
+          "comment": "Phản xạ rất nhanh không ngập ngừng, dùng tốt trạng từ 'very' trước tính từ 'cute'."
+        }
+      ],
+      "improvement_recommendations": [
+        "Ôn lại cách đọc chuẩn bảng chữ cái để đánh vần tên trôi chảy, không nhầm lẫn.",
+        "Luyện phát âm rõ các từ có cụm phụ âm đầu như 'grapes' (/gr/) và 'drink' (/dr/).",
+        "Đa dạng hóa mẫu câu mở đầu và tập mở rộng câu trả lời thêm 1 ý phụ."
+      ],
+      "overall_band_score": 3.75
+    },
+    {
+      "student_name": "Vinh",
+      "audio_file": "Vinh.mp3",
+      "criteria_scores": {
+        "FC": 3.6,
+        "LR": 3.4,
+        "GRA": 3.45,
+        "PR": 3.85
+      },
+      "overall_feedback": {
+        "FC": "Phản xạ tốt với các câu hỏi rập khuôn ngắn (tuổi, màu sắc, thời tiết, con vật), nhưng lúng túng và cần giáo viên mớm lời nhiều lần (There are, fruit, drink, lion, It's). Nói lắp và ngập ngừng nặng ở câu hỏi mở 'Why'.",
+        "LR": "Từ vựng ở mức cơ bản (A1), đủ đáp ứng các câu hỏi trực tiếp (watermelon, chicken, soda, lion, strong). Lặp lại mẫu 'My favorite ... is ...' liên tục và bị bỏ sót danh từ 'drink' trong câu trả lời về đồ uống.",
+        "GRA": "Hạn chế ở câu đơn rất ngắn. Mắc nhiều lỗi ngữ pháp cơ bản: sai cấu trúc giới thiệu số người ('I six people'), thiếu số nhiều ('three sister', 'is lion'), và không tự hình thành được mệnh đề sau 'because' ('because... the strong').",
+        "PR": "Giọng nói khá rõ nhưng mắc lỗi hệ thống rơi âm cuối /z/ của động từ 'is' (đọc thành 'i' ở hầu hết các câu). Ngoài ra còn lỗi phát âm chữ 'H' (gần như 'ice'), rơi âm cuối /z/ ở 'because', 'years' và /d/ ở 'old'."
+      },
+      "sentence_evaluations": [
+        {
+          "index": 1,
+          "question": "Hi, what's your name?",
+          "student_response": "My name is Vinh.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.0,
+            "GRA": 4.0,
+            "PR": 3.8,
+            "average": 3.75
+          },
+          "comment": "Trả lời nhanh nhưng hơi nuốt âm ở cụm 'My name is'."
+        },
+        {
+          "index": 2,
+          "question": "How do you spell your name?",
+          "student_response": "V - I - N - H.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.0,
+            "GRA": 3.0,
+            "PR": 3.6,
+            "average": 3.45
+          },
+          "comment": "Đánh vần đúng thứ tự; chữ 'H' phát âm hơi lệch thành 'ice'."
+        },
+        {
+          "index": 3,
+          "question": "How old are you?",
+          "student_response": "I'm eight years old.",
+          "scores": {
+            "FC": 4.3,
+            "LR": 3.4,
+            "GRA": 4.2,
+            "PR": 3.9,
+            "average": 3.95
+          },
+          "comment": "Phản xạ tốt, đúng ngữ pháp; hơi rơi âm cuối ở 'years' và 'old'."
+        },
+        {
+          "index": 4,
+          "question": "How many people are there in your family?",
+          "student_response": "I six people... There are six people in my family.",
+          "scores": {
+            "FC": 3.4,
+            "LR": 3.4,
+            "GRA": 3.2,
+            "PR": 3.8,
+            "average": 3.45
+          },
+          "comment": "Mở đầu sai cấu trúc ('I six people'), phải có giáo viên nhắc 'There are' mới hoàn thành đúng câu."
+        },
+        {
+          "index": 5,
+          "question": "Who are they?",
+          "student_response": "My mom, dad, three sister... and me.",
+          "scores": {
+            "FC": 3.8,
+            "LR": 3.5,
+            "GRA": 3.2,
+            "PR": 3.6,
+            "average": 3.525
+          },
+          "comment": "Quên chia số nhiều ở 'three sisters' (giáo viên phải sửa), từ 'three' phát âm chưa chuẩn âm /θ/."
+        },
+        {
+          "index": 6,
+          "question": "What is your favorite fruit?",
+          "student_response": "My favorite... fruit is watermelon.",
+          "scores": {
+            "FC": 3.4,
+            "LR": 3.8,
+            "GRA": 3.8,
+            "PR": 3.9,
+            "average": 3.725
+          },
+          "comment": "Ngập ngừng cần giáo viên nhắc từ 'fruit', từ 'is' bị mất âm /z/, phát âm 'watermelon' rõ."
+        },
+        {
+          "index": 7,
+          "question": "What is your favorite food?",
+          "student_response": "My favorite food is... chicken.",
+          "scores": {
+            "FC": 3.8,
+            "LR": 3.5,
+            "GRA": 4.0,
+            "PR": 4.0,
+            "average": 3.825
+          },
+          "comment": "Ngắt nhẹ trước 'chicken', từ 'is' mất âm cuối /z/, phát âm 'chicken' tốt."
+        },
+        {
+          "index": 8,
+          "question": "What is your favorite drink?",
+          "student_response": "My fav... My favorite is soda.",
+          "scores": {
+            "FC": 3.4,
+            "LR": 3.4,
+            "GRA": 3.6,
+            "PR": 4.0,
+            "average": 3.6
+          },
+          "comment": "Ngập ngừng cần giáo viên nhắc 'drink', sau đó bỏ qua từ 'drink' trong câu trả lời."
+        },
+        {
+          "index": 9,
+          "question": "What is your favorite color?",
+          "student_response": "My favorite color is black.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.2,
+            "GRA": 4.0,
+            "PR": 4.0,
+            "average": 3.85
+          },
+          "comment": "Trôi chảy, bật âm cuối /k/ ở 'black' tốt; vẫn rơi âm /z/ ở 'is'."
+        },
+        {
+          "index": 10,
+          "question": "What is your favorite weather?",
+          "student_response": "My favorite weather is sunny.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.5,
+            "GRA": 3.5,
+            "PR": 4.1,
+            "average": 3.825
+          },
+          "comment": "Trôi chảy, rõ ràng; lỗi nhỏ dùng tính từ 'sunny' đứng sau 'is' và rơi âm /z/ ở 'is'."
+        },
+        {
+          "index": 11,
+          "question": "What is your favorite animal?",
+          "student_response": "My favorite animal is lion.",
+          "scores": {
+            "FC": 4.2,
+            "LR": 3.4,
+            "GRA": 3.3,
+            "PR": 4.0,
+            "average": 3.725
+          },
+          "comment": "Phản xạ nhanh; thiếu mạo từ/số nhiều ('lions' hoặc 'the lion') và rơi âm /z/ ở 'is'."
+        },
+        {
+          "index": 12,
+          "question": "Why do you like lion?",
+          "student_response": "I like... li- li- lion because... the strong. It's strong.",
+          "scores": {
+            "FC": 2.8,
+            "LR": 3.5,
+            "GRA": 3.0,
+            "PR": 3.5,
+            "average": 3.2
+          },
+          "comment": "Ngập ngừng và nói lắp nhiều, sai ngữ pháp ('the strong' thay vì 'it's strong'), phải có giáo viên hỗ trợ để hoàn thành câu."
+        }
+      ],
+      "improvement_recommendations": [
+        "Luyện bật âm cuối /z/ cho động từ 'is' và các danh từ số nhiều (sisters, years, lions).",
+        "Ôn chắc mẫu câu 'There are...' và cấu trúc trả lời lý do 'Because it is + tính từ' để tránh bị động khi gặp câu hỏi mở.",
+        "Tập phát âm chậm lại một chút để tránh nuốt âm và nói lắp."
+      ],
+      "overall_band_score": 3.575
+    }
+  ]
+}

@@ -29,6 +29,7 @@ PathLike = Union[str, Path]
 WHISPER_SR = 16000
 WHISPER_CHUNK_SEC = 30.0
 WHISPER_DEFAULT_MODEL = "large-v3-turbo"
+LOCAL_FINETUNED_WHISPER_DIR = ROOT / "transformer_models" / "whisper-large-v3-turbo-vi-ct2"
 LOCAL_CT2_WHISPER_DIR = ROOT / "pretrained_models" / "faster-whisper-large-v3-turbo"
 LEGACY_WHISPER_ALIASES = frozenset({
     "openai/whisper-large-v3-turbo",
@@ -39,7 +40,7 @@ LEGACY_WHISPER_ALIASES = frozenset({
 DEFAULT_ALLOWED_LANGUAGES = ("en",)  # Strictly English-only: no Vietnamese detection/transcription
 
 
-def _local_whisper_ready(local_dir: Path = LOCAL_CT2_WHISPER_DIR) -> bool:
+def _local_whisper_ready(local_dir: Path = LOCAL_FINETUNED_WHISPER_DIR) -> bool:
     return (
         local_dir.is_dir()
         and (local_dir / "model.bin").is_file()
@@ -54,19 +55,24 @@ def _resolve_whisper_model_name(model_name: Optional[str]) -> str:
 
     raw_lower = raw.lower()
     if not raw or raw_lower in LEGACY_WHISPER_ALIASES:
+        if _local_whisper_ready(LOCAL_FINETUNED_WHISPER_DIR):
+            return str(LOCAL_FINETUNED_WHISPER_DIR)
         if _local_whisper_ready(LOCAL_CT2_WHISPER_DIR):
             return str(LOCAL_CT2_WHISPER_DIR)
         return WHISPER_DEFAULT_MODEL
 
-    if raw.startswith("pretrained_models") or "\\" in raw:
+    if raw.startswith("transformer_models") or raw.startswith("pretrained_models") or "/" in raw or "\\" in raw:
         cand = Path(raw)
         if not cand.is_absolute():
             cand = ROOT / cand
         if _local_whisper_ready(cand):
             return str(cand)
-        if _local_whisper_ready(LOCAL_CT2_WHISPER_DIR):
-            return str(LOCAL_CT2_WHISPER_DIR)
-        return WHISPER_DEFAULT_MODEL
+        if raw.startswith("transformer_models") or raw.startswith("pretrained_models") or "\\" in raw:
+            if _local_whisper_ready(LOCAL_FINETUNED_WHISPER_DIR):
+                return str(LOCAL_FINETUNED_WHISPER_DIR)
+            if _local_whisper_ready(LOCAL_CT2_WHISPER_DIR):
+                return str(LOCAL_CT2_WHISPER_DIR)
+            return WHISPER_DEFAULT_MODEL
 
     return raw
 
@@ -186,6 +192,16 @@ def _preload_linux_cuda_libs(force: bool = False) -> List[str]:
                 pass
 
     _LINUX_CUDA_LIBS_PRELOADED = True
+    for d in candidate_dirs:
+        for pat in ("libcudnn*.so.9*", "libcublas*.so.12*"):
+            for m in sorted(glob.glob(str(d / pat))):
+                if m in loaded:
+                    continue
+                try:
+                    ctypes.CDLL(m, mode=rtld_global)
+                    loaded.append(m)
+                except OSError:
+                    pass
     return loaded
 
 
@@ -277,6 +293,173 @@ def _resolve_compute_type(
     return "int8_float16" if (is_full_large and 0 < total_vram_mb < 6500.0) else "float16"
 
 
+def extract_pause_metrics(
+    words: List[Dict[str, Any]],
+    wav_np: Optional[np.ndarray] = None,
+    sr: int = WHISPER_SR,
+    *,
+    pause_thresh_sec: float = 0.65,
+    elongated_word_sec: float = 0.90,
+) -> Dict[str, Any]:
+    """Detect real intra-turn hesitations/pauses from Whisper word timestamps.
+    Handles BOTH:
+      1) Direct inter-word gaps: words[i].start - words[i-1].end >= pause_thresh_sec
+      2) Leading silence absorbed inside an elongated word span (>= elongated_word_sec)
+         verified by RMS energy inside wav_np.
+    Returns clean timing metrics + `pause_annotated` string without altering the raw transcript.
+    """
+    if not words:
+        return {
+            "pauses": [],
+            "pause_count": 0,
+            "max_pause_sec": 0.0,
+            "total_pause_sec": 0.0,
+            "speech_wpm": 0.0,
+            "pause_annotated": "",
+        }
+
+    pauses: List[Dict[str, Any]] = []
+    annotated_tokens: List[str] = []
+
+    def _leading_silence_sec(start_s: float, end_s: float) -> float:
+        if wav_np is None or wav_np.ndim != 1 or len(wav_np) == 0 or sr <= 0:
+            return 0.0
+        s_idx = max(0, int(start_s * sr))
+        e_idx = min(len(wav_np), int(end_s * sr))
+        if e_idx - s_idx < int(pause_thresh_sec * sr):
+            return 0.0
+        seg = wav_np[s_idx:e_idx]
+        frame = max(160, int(0.025 * sr))
+        n_frames = len(seg) // frame
+        if n_frames <= 1:
+            return 0.0
+        overall_rms = float(np.sqrt(np.mean(seg ** 2)))
+        if overall_rms < 1e-4:
+            return 0.0
+        thr = max(0.008, overall_rms * 0.18)
+        lead_frames = 0
+        for f_i in range(n_frames):
+            f_seg = seg[f_i * frame : (f_i + 1) * frame]
+            f_rms = float(np.sqrt(np.mean(f_seg ** 2)))
+            if f_rms < thr:
+                lead_frames += 1
+            else:
+                break
+        return lead_frames * (frame / float(sr))
+
+    prev_end: Optional[float] = None
+    for idx, w in enumerate(words):
+        w_txt = str(w.get("word") or "").strip()
+        if not w_txt:
+            continue
+        w_start = float(w.get("start", 0.0))
+        w_end = max(w_start, float(w.get("end", w_start)))
+
+        if prev_end is not None:
+            gap = w_start - prev_end
+            if gap < pause_thresh_sec and (w_end - w_start) >= elongated_word_sec:
+                lead_sil = _leading_silence_sec(w_start, w_end)
+                if lead_sil >= pause_thresh_sec:
+                    gap = lead_sil
+            if gap >= pause_thresh_sec:
+                dur = round(float(gap), 2)
+                pauses.append({"after_word_idx": max(0, len(annotated_tokens) - 1), "duration_sec": dur})
+                annotated_tokens.append(f"[pause {dur:.1f}s]")
+
+        annotated_tokens.append(w_txt)
+        prev_end = w_end
+
+    first_s = float(words[0].get("start", 0.0))
+    last_e = max(first_s, float(words[-1].get("end", first_s)))
+    span_sec = max(0.3, last_e - first_s)
+    word_count = sum(1 for w in words if str(w.get("word") or "").strip())
+    speech_wpm = round(word_count / span_sec * 60.0, 1) if span_sec > 0.3 else 0.0
+    durations = [p["duration_sec"] for p in pauses]
+    return {
+        "pauses": pauses,
+        "pause_count": len(pauses),
+        "max_pause_sec": round(max(durations), 2) if durations else 0.0,
+        "total_pause_sec": round(sum(durations), 2) if durations else 0.0,
+        "speech_wpm": speech_wpm,
+        "pause_annotated": " ".join(annotated_tokens),
+    }
+
+
+def extract_waveform_pause_metrics(
+    wav_np: Optional[np.ndarray],
+    text: str = "",
+    sr: int = WHISPER_SR,
+    *,
+    pause_thresh_sec: float = 0.65,
+    frame_sec: float = 0.025,
+) -> Dict[str, Any]:
+    """Fast (<1ms) RMS energy pause & WPM detector directly on 1D float32 waveform.
+    Counts ONLY internal silence runs >= pause_thresh_sec strictly between active speech bursts
+    (ignores leading/trailing clip silence), avoiding Whisper word_timestamps hallucinations.
+    """
+    empty = {
+        "pauses": [],
+        "pause_count": 0,
+        "max_pause_sec": 0.0,
+        "total_pause_sec": 0.0,
+        "speech_wpm": 0.0,
+        "pause_annotated": "",
+    }
+    if wav_np is None or getattr(wav_np, "ndim", 0) != 1 or len(wav_np) == 0 or sr <= 0:
+        return empty
+    frame = max(160, int(frame_sec * sr))
+    n_frames = len(wav_np) // frame
+    if n_frames <= 2:
+        return empty
+
+    frames = wav_np[: n_frames * frame].reshape(n_frames, frame)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    overall_rms = float(np.sqrt(np.mean(wav_np * wav_np)))
+    if overall_rms < 1e-4:
+        return empty
+
+    thr = max(0.008, overall_rms * 0.20)
+    active = rms >= thr
+    active_idx = np.flatnonzero(active)
+    if active_idx.size == 0:
+        return empty
+
+    first_i = int(active_idx[0])
+    last_i = int(active_idx[-1])
+    min_pause_frames = max(1, int(round(pause_thresh_sec / frame_sec)))
+    pauses: List[Dict[str, Any]] = []
+    i = first_i + 1
+    while i < last_i:
+        if not active[i]:
+            j = i
+            while j < last_i and not active[j]:
+                j += 1
+            if (j - i) >= min_pause_frames:
+                s_sec = round(i * frame_sec, 2)
+                e_sec = round(j * frame_sec, 2)
+                pauses.append({
+                    "start_sec": s_sec,
+                    "end_sec": e_sec,
+                    "duration_sec": round((j - i) * frame_sec, 2),
+                })
+            i = j
+        else:
+            i += 1
+
+    active_span_sec = max(0.3, (last_i - first_i + 1) * frame_sec)
+    word_count = len(re.findall(r"[A-Za-z0-9']+", text or ""))
+    speech_wpm = round(word_count / active_span_sec * 60.0, 1) if word_count > 0 else 0.0
+    durations = [p["duration_sec"] for p in pauses]
+    return {
+        "pauses": pauses,
+        "pause_count": len(pauses),
+        "max_pause_sec": round(max(durations), 2) if durations else 0.0,
+        "total_pause_sec": round(sum(durations), 2) if durations else 0.0,
+        "speech_wpm": speech_wpm,
+        "pause_annotated": "",
+    }
+
+
 class WhisperTranscriber:
     """
     Faster-Whisper (CTranslate2) ASR — default: large-v3-turbo (float16 on CUDA, int8 on CPU).
@@ -329,7 +512,9 @@ class WhisperTranscriber:
         self.repetition_penalty = float(asr_cfg.get("repetition_penalty", 1.05))
         self.compression_ratio_threshold = float(asr_cfg.get("compression_ratio_threshold", 2.2))
         self.no_repeat_ngram_size = int(asr_cfg.get("no_repeat_ngram_size", 3))
-        self._cpu_threads = int(cpu_threads or asr_cfg.get("cpu_threads", 0))
+        self._cpu_threads = int(
+            cpu_threads or asr_cfg.get("cpu_threads") or os.getenv("SPEAKAI_CPU_THREADS") or 4
+        )
 
         req_compute = compute_type or asr_cfg.get("compute_type") or torch_dtype or asr_cfg.get("torch_dtype") or "auto"
         self.compute_type = _resolve_compute_type(req_compute, self.device, model_name=self.model_name)
@@ -355,7 +540,29 @@ class WhisperTranscriber:
                 local_files_only=is_local,
             )
         except Exception as exc:
-            if fw_device == "cuda" and _is_cuda_cudnn_error(exc):
+            model_ready = False
+            if fw_device == "cuda" and _is_cuda_cudnn_error(exc) and self.compute_type != "int8_float16":
+                try:
+                    self.model = WhisperModel(
+                        self.model_name,
+                        device="cuda",
+                        device_index=fw_index,
+                        compute_type="int8_float16",
+                        cpu_threads=self._cpu_threads,
+                        local_files_only=is_local,
+                    )
+                    self.compute_type = "int8_float16"
+                    self._cuda_compute_type = "int8_float16"
+                    model_ready = True
+                    print(
+                        f"[ASR][WARN] CUDA float16 init failed ({type(exc).__name__}: {exc}); using CUDA int8_float16.",
+                        flush=True,
+                    )
+                except Exception as exc2:
+                    exc = exc2
+            if model_ready:
+                pass
+            elif fw_device == "cuda" and _is_cuda_cudnn_error(exc):
                 print(
                     f"[ASR][WARN] CUDA WhisperModel init failed ({type(exc).__name__}: {exc}); falling back to CPU (int8)",
                     flush=True,
@@ -623,13 +830,18 @@ class WhisperTranscriber:
         *,
         language: Optional[str],
         prompt: Optional[str] = None,
-    ) -> Tuple[str, str, str, float]:
+        beam_size: Optional[int] = None,
+        temperature: Optional[Tuple[float, ...]] = None,
+        word_timestamps: bool = False,
+    ) -> Tuple[str, str, str, float, List[Dict[str, Any]]]:
         self.ensure_loaded()
         orig_wav_np = wav_np
         orig_duration_sec = float(orig_wav_np.shape[0]) / float(WHISPER_SR) if orig_wav_np.ndim == 1 else 0.0
+        pad_left_sec = 0.0
         if orig_wav_np.ndim == 1 and 0 < orig_wav_np.shape[0] < int(28.0 * WHISPER_SR):
             pad_left = int(0.20 * WHISPER_SR)
             pad_right = int(0.12 * WHISPER_SR)
+            pad_left_sec = pad_left / float(WHISPER_SR)
             wav_np = np.ascontiguousarray(
                 np.pad(orig_wav_np, (pad_left, pad_right), mode="constant"),
                 dtype=np.float32,
@@ -657,16 +869,21 @@ class WhisperTranscriber:
         else:
             eff_max_new = min(remaining, duration_token_cap)
 
+        eff_beam = max(1, int(self.beam_size if beam_size is None else beam_size))
+        eff_temp = getattr(self, "temperature", (0.0, 0.2)) if temperature is None else tuple(float(t) for t in temperature)
         trans_kw: Dict[str, Any] = {
             "language": language or "en",
             "task": "transcribe",
-            "beam_size": self.beam_size,
+            "beam_size": eff_beam,
+            "best_of": min(2, eff_beam),
             "patience": self.patience,
-            "temperature": getattr(self, "temperature", (0.0, 0.2, 0.4)),
+            "temperature": eff_temp,
             "repetition_penalty": float(getattr(self, "repetition_penalty", 1.05)),
             "compression_ratio_threshold": float(getattr(self, "compression_ratio_threshold", 2.2)),
             "no_repeat_ngram_size": int(getattr(self, "no_repeat_ngram_size", 3)),
             "vad_filter": False,
+            "without_timestamps": False if word_timestamps else (orig_duration_sec < 25.0),
+            "word_timestamps": bool(word_timestamps),
             "condition_on_previous_text": False,
             "max_new_tokens": eff_max_new,
         }
@@ -675,9 +892,10 @@ class WhisperTranscriber:
         if getattr(self, "_transcribe_params", None):
             trans_kw = {k: v for k, v in trans_kw.items() if k in self._transcribe_params}
 
-        def _collect_text(segs: Any) -> Tuple[str, float]:
+        def _collect_text(segs: Any) -> Tuple[str, float, List[Dict[str, Any]]]:
             parts: List[str] = []
             lps: List[float] = []
+            collected_words: List[Dict[str, Any]] = []
             for seg in segs:
                 stxt = (seg.text or "").strip()
                 if not stxt:
@@ -687,10 +905,21 @@ class WhisperTranscriber:
                     continue
                 parts.append(stxt)
                 lps.append(alp)
+                if word_timestamps:
+                    for w_obj in (getattr(seg, "words", None) or []):
+                        wt = str(getattr(w_obj, "word", "") or "").strip()
+                        if not wt:
+                            continue
+                        ws = max(0.0, float(getattr(w_obj, "start", 0.0)) - pad_left_sec)
+                        we = max(ws, float(getattr(w_obj, "end", ws)) - pad_left_sec)
+                        if orig_duration_sec > 0:
+                            ws = min(orig_duration_sec, ws)
+                            we = min(orig_duration_sec, we)
+                        collected_words.append({"word": wt, "start": round(ws, 2), "end": round(we, 2)})
             mean_lp = (sum(lps) / float(len(lps))) if lps else -9.0
-            return " ".join(parts), mean_lp
+            return " ".join(parts), mean_lp, collected_words
 
-        def _exec_transcribe(kw: Dict[str, Any], audio_arr: Optional[np.ndarray] = None) -> Tuple[str, float, Any]:
+        def _exec_transcribe(kw: Dict[str, Any], audio_arr: Optional[np.ndarray] = None) -> Tuple[str, float, Any, List[Dict[str, Any]]]:
             target_wav = wav_np if audio_arr is None else audio_arr
             eff_kw = (
                 {k: v for k, v in kw.items() if k in self._transcribe_params}
@@ -699,8 +928,8 @@ class WhisperTranscriber:
             )
             try:
                 segs, inf = self.model.transcribe(target_wav, **eff_kw)
-                txt, mlp = _collect_text(segs)
-                return txt, mlp, inf
+                txt, mlp, wlist = _collect_text(segs)
+                return txt, mlp, inf, wlist
             except RuntimeError as exc:
                 if self.device.type == "cuda" and _is_cuda_cudnn_error(exc):
                     if sys.platform.startswith("linux") and not self._retried_linux_preload:
@@ -708,8 +937,8 @@ class WhisperTranscriber:
                         _preload_linux_cuda_libs(force=True)
                         try:
                             segs, inf = self.model.transcribe(target_wav, **eff_kw)
-                            txt, mlp = _collect_text(segs)
-                            return txt, mlp, inf
+                            txt, mlp, wlist = _collect_text(segs)
+                            return txt, mlp, inf, wlist
                         except RuntimeError as exc2:
                             self._fallback_to_cpu(f"{type(exc2).__name__}: {exc2}")
                     else:
@@ -720,11 +949,11 @@ class WhisperTranscriber:
                         else kw
                     )
                     segs, inf = self.model.transcribe(target_wav, **cpu_eff_kw)
-                    txt, mlp = _collect_text(segs)
-                    return txt, mlp, inf
+                    txt, mlp, wlist = _collect_text(segs)
+                    return txt, mlp, inf, wlist
                 raise
 
-        raw_text, raw_lp, info = _exec_transcribe(trans_kw)
+        raw_text, raw_lp, info, raw_words = _exec_transcribe(trans_kw)
         used_lang = getattr(info, "language", None) or language or "en"
         alt_text = ""
         norm_alnum = lambda s: re.findall(r"[a-z0-9']+", (s or "").lower())
@@ -747,6 +976,10 @@ class WhisperTranscriber:
                 (not cleaned_preview)
                 or has_phrase_echo
                 or ("student answer" in raw_text.lower())
+                or (
+                    len(raw_tokens) >= 3
+                    and " ".join(raw_tokens) in " ".join(prompt_tokens_list)
+                )
             )
             max_plausible_words = max(10, int(math.ceil(orig_duration_sec * 6.5)))
             too_many_words = len(raw_tokens) > max_plausible_words
@@ -755,19 +988,22 @@ class WhisperTranscriber:
             if looks_like_prompt_echo or too_many_words or low_conf_prompt:
                 unprompted_ran = True
                 trans_kw.pop("initial_prompt", None)
-                retry_text, retry_lp, info_retry = _exec_transcribe(trans_kw)
+                retry_text, retry_lp, info_retry, retry_words = _exec_transcribe(trans_kw)
                 retry_clean = clean_whisper_hallucinations(retry_text)
                 if looks_like_prompt_echo:
                     if retry_clean:
                         raw_text = retry_text
                         raw_lp = retry_lp
+                        raw_words = retry_words
                         used_lang = getattr(info_retry, "language", None) or used_lang
                 elif not retry_clean and low_conf_prompt:
                     raw_text = ""
                     raw_lp = retry_lp
+                    raw_words = []
                 elif (retry_lp > raw_lp + 0.08) or (too_many_words and len(retry_text.split()) < len(raw_tokens)):
                     raw_text = retry_text
                     raw_lp = retry_lp
+                    raw_words = retry_words
                     used_lang = getattr(info_retry, "language", None) or used_lang
                 elif retry_clean and len(retry_clean.split()) <= max_plausible_words and norm_alnum(retry_clean) != raw_tokens:
                     alt_text = retry_clean
@@ -777,7 +1013,7 @@ class WhisperTranscriber:
             if (
                 not alt_text
                 and not unprompted_ran
-                and (raw_lp < -0.55 or is_spelling_prompt)
+                and (raw_lp < -0.70 or is_spelling_prompt)
                 and orig_wav_np.ndim == 1
                 and 0 < orig_wav_np.shape[0] < int(28.0 * WHISPER_SR)
             ):
@@ -787,7 +1023,11 @@ class WhisperTranscriber:
                 )
                 kw_no_prompt = dict(trans_kw)
                 kw_no_prompt.pop("initial_prompt", None)
-                alt_raw, alt_lp, _ = _exec_transcribe(kw_no_prompt, audio_arr=alt_wav_np)
+                kw_no_prompt["beam_size"] = min(eff_beam, 2)
+                kw_no_prompt["temperature"] = (0.0,)
+                kw_no_prompt["word_timestamps"] = False
+                kw_no_prompt["without_timestamps"] = True
+                alt_raw, alt_lp, _, _ = _exec_transcribe(kw_no_prompt, audio_arr=alt_wav_np)
                 alt_clean = clean_whisper_hallucinations(alt_raw)
                 lp_margin = 0.25 if is_spelling_prompt else 0.15
                 alt_tokens = norm_alnum(alt_clean)
@@ -801,7 +1041,7 @@ class WhisperTranscriber:
                 ):
                     alt_text = alt_clean
 
-        return raw_text, str(used_lang).lower(), alt_text, float(raw_lp)
+        return raw_text, str(used_lang).lower(), alt_text, float(raw_lp), raw_words
 
     def _transcribe_waveform_with_meta(
         self,
@@ -809,6 +1049,9 @@ class WhisperTranscriber:
         *,
         language_override: Optional[str] = None,
         prompt: Optional[str] = None,
+        beam_size: Optional[int] = None,
+        temperature: Optional[Tuple[float, ...]] = None,
+        word_timestamps: bool = False,
     ) -> Dict[str, Any]:
         """Process 1D float32 numpy waveform and return normalized transcript + metadata."""
         from infer.lang_id import compute_vietnamese_percent, text_looks_vietnamese
@@ -816,13 +1059,21 @@ class WhisperTranscriber:
         target_mode = (language_override or ("auto" if self._explicit_auto else self.language) or "en").strip().lower()
 
         if target_mode not in ("auto", "", "none"):
-            raw_text, used_lang, alt_text, raw_lp = self._run_ct2_transcribe(
+            raw_text, used_lang, alt_text, raw_lp, raw_words = self._run_ct2_transcribe(
                 wav_np,
                 language=target_mode,
                 prompt=prompt,
+                beam_size=beam_size,
+                temperature=temperature,
+                word_timestamps=word_timestamps,
             )
             is_vi = used_lang in ("vi", "vie", "vietnamese")
             normalized_text = _normalize_transcript(raw_text, is_vietnamese=is_vi)
+            pause_info = (
+                extract_pause_metrics(raw_words, wav_np, WHISPER_SR)
+                if (word_timestamps and raw_words)
+                else extract_waveform_pause_metrics(wav_np, normalized_text, WHISPER_SR)
+            )
             return {
                 "text": normalized_text,
                 "raw_text": raw_text.strip(),
@@ -830,14 +1081,17 @@ class WhisperTranscriber:
                 "avg_logprob": round(raw_lp, 3),
                 "language": used_lang,
                 "is_vietnamese": is_vi,
+                "word_timestamps": raw_words if word_timestamps else [],
+                **pause_info,
             }
 
         # Bilingual auto mode (e.g., EN/VI)
         detected_lang, lang_probs = self.detect_language_probs(wav_np)
-        raw_text, used_lang, alt_text, raw_lp = self._run_ct2_transcribe(
+        raw_text, used_lang, alt_text, raw_lp, raw_words = self._run_ct2_transcribe(
             wav_np,
             language=detected_lang,
             prompt=prompt,
+            word_timestamps=word_timestamps,
         )
 
         vi_prob = float(lang_probs.get("vi", 1.0 if used_lang == "vi" else 0.0))
@@ -849,6 +1103,11 @@ class WhisperTranscriber:
         )
         final_lang = "vi" if is_vi else ("en" if used_lang not in ("vi", "vie", "vietnamese") else used_lang)
         normalized_text = _normalize_transcript(raw_text, is_vietnamese=is_vi)
+        pause_info = (
+            extract_pause_metrics(raw_words, wav_np, WHISPER_SR)
+            if (word_timestamps and raw_words)
+            else extract_waveform_pause_metrics(wav_np, normalized_text, WHISPER_SR)
+        )
         return {
             "text": normalized_text,
             "raw_text": raw_text.strip(),
@@ -856,6 +1115,8 @@ class WhisperTranscriber:
             "avg_logprob": round(raw_lp, 3),
             "language": final_lang,
             "is_vietnamese": is_vi,
+            "word_timestamps": raw_words if word_timestamps else [],
+            **pause_info,
             **vi_stats,
         }
 
@@ -867,6 +1128,9 @@ class WhisperTranscriber:
         language: Optional[str] = None,
         skip_vad_check: bool = False,
         prompt: Optional[str] = None,
+        beam_size: Optional[int] = None,
+        temperature: Optional[Tuple[float, ...]] = None,
+        word_timestamps: bool = False,
     ) -> Dict[str, Any]:
         """Transcribe an in-memory 1D mono waveform without temporary file I/O."""
         from infer.lang_id import compute_vietnamese_percent
@@ -904,7 +1168,14 @@ class WhisperTranscriber:
         target_mode = (language or ("auto" if self._explicit_auto else self.language) or "en").strip().lower()
 
         if target_mode not in ("auto", "", "none") or wav_np.shape[0] <= chunk_samples:
-            res = self._transcribe_waveform_with_meta(wav_np, language_override=language, prompt=prompt)
+            res = self._transcribe_waveform_with_meta(
+                wav_np,
+                language_override=language,
+                prompt=prompt,
+                beam_size=beam_size,
+                temperature=temperature,
+                word_timestamps=word_timestamps,
+            )
             res["duration_sec"] = duration_sec
             return res
 
@@ -957,11 +1228,22 @@ class WhisperTranscriber:
         *,
         language: Optional[str] = None,
         prompt: Optional[str] = None,
+        beam_size: Optional[int] = None,
+        temperature: Optional[Tuple[float, ...]] = None,
+        word_timestamps: bool = False,
     ) -> Dict[str, Any]:
-        """Transcribe audio file and return metadata including detected language."""
+        """Transcribe audio file and return metadata including detected language and optional word timestamps."""
         wav, sr = load_audio_file(audio_path)
         wav = wav.mean(0)
-        return self.transcribe_waveform(wav, sample_rate=sr, language=language, prompt=prompt)
+        return self.transcribe_waveform(
+            wav,
+            sample_rate=sr,
+            language=language,
+            prompt=prompt,
+            beam_size=beam_size,
+            temperature=temperature,
+            word_timestamps=word_timestamps,
+        )
 
     def transcribe(self, audio_path: PathLike, prompt: Optional[str] = None) -> str:
         """Transcribe audio file and return normalized text string."""
@@ -1019,6 +1301,15 @@ def transcribe_audio_with_meta(
     *,
     asr_config: Optional[Dict[str, Any]] = None,
     prompt: Optional[str] = None,
+    beam_size: Optional[int] = None,
+    temperature: Optional[Tuple[float, ...]] = None,
+    word_timestamps: bool = False,
 ) -> Dict[str, Any]:
-    """Convenience helper returning transcript with language and detection metadata."""
-    return get_transcriber(asr_config=asr_config).transcribe_with_meta(audio_path, prompt=prompt)
+    """Convenience helper returning transcript with language, pause metrics, and detection metadata."""
+    return get_transcriber(asr_config=asr_config).transcribe_with_meta(
+        audio_path,
+        prompt=prompt,
+        beam_size=beam_size,
+        temperature=temperature,
+        word_timestamps=word_timestamps,
+    )

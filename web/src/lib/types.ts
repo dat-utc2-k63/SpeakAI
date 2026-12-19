@@ -161,10 +161,32 @@ export interface DialogueTurn {
     phonemes?: PhonemeErrorItem[];
   };
   words_detail?: WordDetailItem[];
+  pause_count?: number;
+  max_pause_sec?: number;
+  total_pause_sec?: number;
+  speech_wpm?: number;
+  pause_annotated?: string;
+  duration_sec?: number;
+  was_edited?: boolean;
+  asr_before?: string;
+  teacher_prompt?: string;
+}
+
+export interface ReviewTurn {
+  turn_id: number;
+  role: 'teacher' | 'student';
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  transcript: string;
+  raw_transcript?: string;
+  audio?: string | null;
+  deleted?: boolean;
 }
 
 export interface AssessmentResultJson {
   title?: string;
+  transcript_reviewed?: boolean;
   student?: {
     transcript?: string;
     full_audio?: string;
@@ -451,6 +473,7 @@ export interface AssignmentRecord {
     name: string;
     code: string;
     course_type?: ExamType;
+    status?: ClassStatus;
   } | null;
   lesson?: {
     id: string;
@@ -462,6 +485,7 @@ export interface AssignmentRecord {
   best_score?: number | null;
   latest_session?: PracticeSession | null;
   has_late_submission?: boolean;
+  has_draft?: boolean;
 }
 
 export interface ClassroomAnalysisRecord {

@@ -29,13 +29,16 @@ inference:
   max_upload_mb: 300
 
 asr:
-  engine: faster-whisper  # CTranslate2 Whisper Large-v3-Turbo (float16 CUDA / int8 CPU), Beam Search 5
-  model_name: large-v3-turbo
+  engine: faster-whisper  # Fine-tuned Whisper Large-v3-Turbo (VI-accented EN, CTranslate2), Beam Search 5
+  model_name: transformer_models/whisper-large-v3-turbo-vi-ct2
   language: en
   allowed_languages: [en]
   beam_size: 5
+  teacher_beam_size: 2
+  initial_prompt: ""
+  teacher_initial_prompt: ""
   patience: 1.0
-  temperature: [0.0, 0.2, 0.4]
+  temperature: [0.0, 0.2]
   repetition_penalty: 1.05
   compression_ratio_threshold: 2.2
   no_repeat_ngram_size: 3
@@ -59,13 +62,14 @@ wavlm:
   use_lora: true
   lora_r: 8
   lora_alpha: 16
-  lora_target_modules: [q_proj, v_proj]
+  lora_dropout: 0.1
+  lora_target_modules: [q_proj, k_proj, v_proj, out_proj, intermediate_dense, output_dense]
 
 transformer:
   num_layers: 3
   num_heads: 8
   ff_dim: 2048
-  dropout: 0.1
+  dropout: 0.25
   max_seq_len: 800
 
 ctc_align:
@@ -75,7 +79,7 @@ phoneme_graph:
   hidden_dim: 256
   num_gat_layers: 2
   num_heads: 4
-  dropout: 0.1
+  dropout: 0.2
   edge_types:
     sequential: true
     same_word: true
@@ -83,23 +87,37 @@ phoneme_graph:
 
 multitask:
   hidden_dim: 256
-  dropout: 0.1
+  dropout: 0.25
+  use_canon_conditioning: true
+  canon_emb_dim: 256
   utterance_aspects: [accuracy, fluency, completeness, prosodic, total]
   word_aspects: [accuracy, stress, total]
   phoneme_aspects: [accuracy]
   score_scale: 5.0
 
+l2_mdd:
+  checkpoint: transformer_models/l2_mdd_best.pt
+  temperature: 1.2389
+  sensitivity_threshold: 0.60
+
 scorer:
   phoneme_low_threshold: 1.2
+  # Continuous psychometric SpeechOcean762 (0-10) + calibrated L2-MDD error rate -> True IELTS PR (1.0-9.0, 0.1 precision)
+  p_anchor_eff: 6.20
+  p_anchor_band: 4.10
+  p_knee_eff: 7.50
+  p_slope_low: 0.40
+  p_slope_high: 1.55
   l2_mdd_penalty:
     enabled: true
+    weight: 0.35
 
-# Cấu hình đánh giá Ngữ pháp & Từ vựng tự nhiên (LanguageTool + spaCy + wordfreq + NLTK + Single LLM)
+# Cau hinh danh gia True IELTS Speaking (Unified DeepSeek Flash + lightweight offline fallback)
 nlp_scoring:
   enabled: true
-  rounding_step: 0.5
-  llm_weight: 0.6
-  nlp_weight: 0.4
+  rounding_step: 0.1
+  llm_weight: 1.0
+  nlp_weight: 0.0
   llm_timeout_sec: 60
 
 sentence_split:

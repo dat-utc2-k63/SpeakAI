@@ -21,10 +21,7 @@ transformers>=4.45.0
 peft>=0.7.0
 accelerate>=0.26.0
 safetensors>=0.4.0
-nltk>=3.8.1
-spacy>=3.7.0
-wordfreq>=3.1.0
-language-tool-python>=3.4.0
+nltk>=3.8.1  # CMUdict phoneme lexicon fallback
 
 # --- Speaker Diarization (ERes2Net) & Denoise ---
 huggingface_hub>=0.23.0,<3.0

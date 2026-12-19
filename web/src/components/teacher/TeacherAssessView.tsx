@@ -3,12 +3,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   BarChart3,
   CheckCircle2,
   CloudUpload,
   History,
   Loader2,
   Mic,
+  RotateCcw,
   Save,
   Search,
   Trash2,
@@ -67,6 +69,25 @@ interface TeacherAssessViewProps {
 }
 
 const HISTORY_PAGE_SIZE = 8;
+
+interface ReviewTurn {
+  turn_id: number;
+  role: 'teacher' | 'student';
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  audio?: string;
+  transcript: string;
+  raw_transcript?: string;
+  deleted?: boolean;
+}
+
+function formatTimeSec(sec?: number): string {
+  const s = Math.max(0, Number(sec || 0));
+  const m = Math.floor(s / 60);
+  const rem = Math.floor(s % 60);
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
 
 export function TeacherAssessView({
   currentUser,
@@ -135,10 +156,16 @@ export function TeacherAssessView({
   const [dragOver, setDragOver] = useState(false);
   const [selectedStudentId, setSelectedStudentId] = useState('');
   const [scoreTeacher, setScoreTeacher] = useState(false);
+  const [requireReview, setRequireReview] = useState(true);
 
   const [processing, setProcessing] = useState(false);
   const [stepLabel, setStepLabel] = useState('');
   const [draftId, setDraftId] = useState<string | null>(null);
+  const [reviewTaskId, setReviewTaskId] = useState<string | null>(null);
+  const [reviewTurns, setReviewTurns] = useState<ReviewTurn[]>([]);
+  const [originalReviewMap, setOriginalReviewMap] = useState<Record<number, { role: 'teacher' | 'student'; transcript: string }>>({});
+  const [confirmingReview, setConfirmingReview] = useState(false);
+  const pendingUploadPromiseRef = useRef<Promise<string> | null>(null);
   const [analysisResult, setAnalysisResult] = useState<AssessmentResultJson | null>(null);
   const [aiEval, setAiEval] = useState<AiEvalResult | null>(null);
   const [speakerView, setSpeakerView] = useState<'student' | 'teacher'>('student');
@@ -233,93 +260,10 @@ export function TeacherAssessView({
   );
   const studentEmb = useMemo(() => parseVoiceEmbeddings(selectedStudent), [selectedStudent]);
 
-  const handleRunAssessment = async () => {
-    if (!gpuUrl.trim()) {
-      showToast('Hệ thống chấm điểm hiện chưa sẵn sàng. Vui lòng thử lại sau.', 'danger');
-      return;
-    }
-    if (!teacherEmb) {
-      showToast('Bạn chưa đăng ký mẫu giọng nói Giáo viên trong Hồ sơ.', 'danger');
-      return;
-    }
-    if (!selectedStudent || !studentEmb) {
-      showToast('Vui lòng chọn Học viên đã có mẫu giọng nói.', 'danger');
-      return;
-    }
-    if (!audioFile) {
-      showToast('Vui lòng chọn file âm thanh hội thoại 1-1!', 'danger');
-      return;
-    }
-
-    if (draftId) {
-      await cleanupDraft(draftId);
-      setDraftId(null);
-    }
-
-    setProcessing(true);
-    setAnalysisResult(null);
-    setAiEval(null);
-    setSpeakerView('student');
-    setStepLabel('Đang tải bản ghi hội thoại lên để phân tích...');
-
-    try {
-      // Upload full conversation audio to Supabase in parallel while GPU processes it
-      const uploadAudioPromise = uploadConversationAudio(currentUser.id, audioFile).catch(() => '');
-
-      const formData = new FormData();
-      formData.append('audio', audioFile);
-      formData.append('teacher_embeddings_json', JSON.stringify(teacherEmb));
-      formData.append('student_embeddings_json', JSON.stringify(studentEmb));
-      formData.append('score_teacher', scoreTeacher ? 'true' : 'false');
-
-      const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
-      const userRole = currentUser?.role || 'teacher';
-      const startRes = await fetch(`${cleanApi}/assess_start`, {
-        method: 'POST',
-        headers: await getAuthHeaders(userRole),
-        body: formData,
-      });
-
-      const startJson = (await startRes.json().catch(() => ({}))) as {
-        success?: boolean;
-        task_id?: string;
-        error?: string;
-        detail?: string;
-      };
-      if (!startRes.ok || !startJson.success || !startJson.task_id) {
-        throw new Error(
-          startJson.error || startJson.detail || 'Không thể gửi bản ghi âm để chấm điểm. Vui lòng thử lại.',
-        );
-      }
-
-      const taskId = startJson.task_id;
-      let gpuResult: AssessmentResultJson | null = null;
-      while (true) {
-        await new Promise((r) => setTimeout(r, 2000));
-        const pollRes = await fetch(`${cleanApi}/assess_status/${taskId}`, {
-          headers: await getAuthHeaders(userRole),
-        });
-        const pollJson = (await pollRes.json().catch(() => ({}))) as {
-          success?: boolean;
-          error?: string;
-          detail?: string;
-          data?: { status?: string; step?: string; result?: AssessmentResultJson; error?: string };
-        };
-        if (!pollRes.ok || !pollJson.success) {
-          throw new Error(pollJson.error || pollJson.detail || 'Lỗi kiểm tra tiến độ chấm bài');
-        }
-        const task = pollJson.data || {};
-        if (task.step) setStepLabel(formatFriendlyStep(task.step));
-        if (task.status === 'completed' && task.result) {
-          gpuResult = task.result;
-          break;
-        }
-        if (task.status === 'error') {
-          throw new Error(task.error || 'Không thể xử lý bản ghi âm. Vui lòng thử lại.');
-        }
-      }
-
-      const uploadedUrl = await uploadAudioPromise;
+  const finalizeScoredResult = useCallback(
+    async (gpuResult: AssessmentResultJson, uploadPromise?: Promise<string> | null) => {
+      if (!selectedStudent) return;
+      const uploadedUrl = uploadPromise ? await uploadPromise.catch(() => '') : '';
       const draft = await createAssessment(currentUser.id, selectedStudent.id, uploadedUrl, {
         classId: selectedClassId || null,
         lessonId: selectedLessonId || null,
@@ -344,12 +288,225 @@ export function TeacherAssessView({
       setAnalysisResult(gpuResult);
       setAiEval(evalRes);
       setCustomTitle(`Hội thoại 1-1 · ${selectedStudent.full_name}`);
-      showToast('Phân tích hội thoại & chấm điểm hoàn tất!', 'success');
+      showToast('Phân tích hội thoại & chấm điểm hoàn tất! Nhấn "Lưu vào Lịch sử" để lưu kết quả & dữ liệu fine-tune.', 'success');
+    },
+    [currentUser.id, gpuUrl, selectedClassId, selectedLessonId, selectedStudent, showToast],
+  );
+
+  const pollAssessmentUntilPauseOrDone = useCallback(
+    async (taskId: string, cleanApi: string, userRole: string) => {
+      while (true) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const pollRes = await fetch(`${cleanApi}/assess_status/${taskId}`, {
+          headers: await getAuthHeaders(userRole),
+        });
+        const pollJson = (await pollRes.json().catch(() => ({}))) as {
+          success?: boolean;
+          error?: string;
+          detail?: string;
+          data?: {
+            status?: string;
+            step?: string;
+            result?: AssessmentResultJson;
+            review_turns?: ReviewTurn[];
+            error?: string;
+          };
+        };
+        if (!pollRes.ok || !pollJson.success) {
+          throw new Error(pollJson.error || pollJson.detail || 'Lỗi kiểm tra tiến độ chấm bài');
+        }
+        const task = pollJson.data || {};
+        if (task.step) setStepLabel(formatFriendlyStep(task.step));
+        if (task.status === 'awaiting_review' && Array.isArray(task.review_turns)) {
+          return { kind: 'awaiting_review' as const, reviewTurns: task.review_turns };
+        }
+        if (task.status === 'completed' && task.result) {
+          return { kind: 'completed' as const, result: task.result };
+        }
+        if (task.status === 'error') {
+          throw new Error(task.error || 'Không thể xử lý bản ghi âm. Vui lòng thử lại.');
+        }
+        if (task.status === 'cancelled') {
+          throw new Error('Tác vụ đã bị hủy.');
+        }
+      }
+    },
+    [],
+  );
+
+  const handleRunAssessment = async () => {
+    if (!gpuUrl.trim()) {
+      showToast('Hệ thống chấm điểm hiện chưa sẵn sàng. Vui lòng thử lại sau.', 'danger');
+      return;
+    }
+    if (!teacherEmb) {
+      showToast('Bạn chưa đăng ký mẫu giọng nói Giáo viên trong Hồ sơ.', 'danger');
+      return;
+    }
+    if (!selectedStudent || !studentEmb) {
+      showToast('Vui lòng chọn Học viên đã có mẫu giọng nói.', 'danger');
+      return;
+    }
+    if (!audioFile) {
+      showToast('Vui lòng chọn file âm thanh hội thoại 1-1!', 'danger');
+      return;
+    }
+
+    if (draftId) {
+      await cleanupDraft(draftId);
+      setDraftId(null);
+    }
+
+    setProcessing(true);
+    setReviewTaskId(null);
+    setReviewTurns([]);
+    setOriginalReviewMap({});
+    setAnalysisResult(null);
+    setAiEval(null);
+    setSpeakerView('student');
+    setStepLabel('Đang tải bản ghi hội thoại lên để phân tích...');
+
+    try {
+      // Upload full conversation audio to Supabase in parallel while GPU processes it
+      const uploadAudioPromise = uploadConversationAudio(currentUser.id, audioFile).catch(() => '');
+      pendingUploadPromiseRef.current = uploadAudioPromise;
+
+      const formData = new FormData();
+      formData.append('audio', audioFile);
+      formData.append('teacher_embeddings_json', JSON.stringify(teacherEmb));
+      formData.append('student_embeddings_json', JSON.stringify(studentEmb));
+      formData.append('score_teacher', scoreTeacher ? 'true' : 'false');
+      formData.append('require_review', requireReview ? 'true' : 'false');
+      formData.append('student_name', selectedStudent.full_name);
+
+      const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
+      const userRole = currentUser?.role || 'teacher';
+      const startRes = await fetch(`${cleanApi}/assess_start`, {
+        method: 'POST',
+        headers: await getAuthHeaders(userRole),
+        body: formData,
+      });
+
+      const startJson = (await startRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        task_id?: string;
+        error?: string;
+        detail?: string;
+      };
+      if (!startRes.ok || !startJson.success || !startJson.task_id) {
+        throw new Error(
+          startJson.error || startJson.detail || 'Không thể gửi bản ghi âm để chấm điểm. Vui lòng thử lại.',
+        );
+      }
+
+      const taskId = startJson.task_id;
+      const pollOutcome = await pollAssessmentUntilPauseOrDone(taskId, cleanApi, userRole);
+      if (pollOutcome.kind === 'awaiting_review') {
+        const origMap: Record<number, { role: 'teacher' | 'student'; transcript: string }> = {};
+        pollOutcome.reviewTurns.forEach((t) => {
+          origMap[t.turn_id] = { role: t.role, transcript: t.transcript };
+        });
+        setReviewTaskId(taskId);
+        setReviewTurns(pollOutcome.reviewTurns.map((t) => ({ ...t, deleted: false })));
+        setOriginalReviewMap(origMap);
+        showToast(`Đã nhận diện ${pollOutcome.reviewTurns.length} lượt nói. Hãy kiểm tra transcript rồi bấm Xác nhận chấm điểm.`, 'info');
+        return;
+      }
+
+      await finalizeScoredResult(pollOutcome.result, pendingUploadPromiseRef.current);
+      pendingUploadPromiseRef.current = null;
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Lỗi chấm hội thoại', 'danger');
     } finally {
       setProcessing(false);
     }
+  };
+
+  const handleUpdateReviewTurn = (turnId: number, patch: Partial<ReviewTurn>) => {
+    setReviewTurns((prev) => prev.map((t) => (t.turn_id === turnId ? { ...t, ...patch } : t)));
+  };
+
+  const handleResetReviewTurn = (turnId: number) => {
+    const orig = originalReviewMap[turnId];
+    if (!orig) return;
+    handleUpdateReviewTurn(turnId, { role: orig.role, transcript: orig.transcript, deleted: false });
+  };
+
+  const handleConfirmReview = async () => {
+    if (!reviewTaskId) return;
+    const activeCount = reviewTurns.filter((t) => !t.deleted && t.transcript.trim()).length;
+    if (activeCount === 0) {
+      showToast('Cần giữ lại ít nhất 1 lượt nói có nội dung để chấm điểm.', 'info');
+      return;
+    }
+
+    const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
+    const userRole = currentUser?.role || 'teacher';
+    const currentTaskId = reviewTaskId;
+
+    setConfirmingReview(true);
+    setProcessing(true);
+    setStepLabel('Đang xác nhận transcript đã duyệt và bắt đầu chấm điểm...');
+
+    try {
+      const confirmRes = await fetch(`${cleanApi}/assess_confirm/${currentTaskId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(await getAuthHeaders(userRole)),
+        },
+        body: JSON.stringify({
+          turns: reviewTurns.map((t) => ({
+            turn_id: t.turn_id,
+            role: t.role,
+            transcript: t.transcript,
+            deleted: Boolean(t.deleted),
+          })),
+        }),
+      });
+      const confirmJson = (await confirmRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        detail?: string;
+      };
+      if (!confirmRes.ok || !confirmJson.success) {
+        throw new Error(confirmJson.error || confirmJson.detail || 'Không thể xác nhận transcript để chấm điểm.');
+      }
+
+      setReviewTaskId(null);
+      setReviewTurns([]);
+      setOriginalReviewMap({});
+
+      const pollOutcome = await pollAssessmentUntilPauseOrDone(currentTaskId, cleanApi, userRole);
+      if (pollOutcome.kind === 'completed') {
+        await finalizeScoredResult(pollOutcome.result, pendingUploadPromiseRef.current);
+        pendingUploadPromiseRef.current = null;
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Lỗi xác nhận transcript', 'danger');
+    } finally {
+      setConfirmingReview(false);
+      setProcessing(false);
+    }
+  };
+
+  const handleCancelReview = async () => {
+    const currentTaskId = reviewTaskId;
+    setReviewTaskId(null);
+    setReviewTurns([]);
+    setOriginalReviewMap({});
+    pendingUploadPromiseRef.current = null;
+    if (!currentTaskId) return;
+    try {
+      const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
+      await fetch(`${cleanApi}/assess_cancel/${currentTaskId}`, {
+        method: 'POST',
+        headers: await getAuthHeaders(currentUser?.role || 'teacher'),
+      });
+    } catch {
+      // ignore cancel errors
+    }
+    showToast('Đã hủy phiên duyệt transcript.', 'info');
   };
 
   const handleSaveAssessment = async () => {
@@ -684,9 +841,19 @@ export function TeacherAssessView({
                 <span>Chấm thêm điểm phát âm cho lượt nói của Giáo viên (tùy chọn)</span>
               </label>
 
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-blue-200 bg-blue-50/60 p-3.5 text-xs font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={requireReview}
+                  onChange={(e) => setRequireReview(e.target.checked)}
+                  className="h-4 w-4 rounded accent-blue-600"
+                />
+                <span>Duyệt &amp; sửa transcript trước khi chấm điểm (khi bấm Lưu kết quả sẽ lưu kèm audio để fine-tune ASR)</span>
+              </label>
+
               <button
                 type="button"
-                disabled={processing || !audioFile || !teacherEmb || !studentEmb}
+                disabled={processing || confirmingReview || !audioFile || !teacherEmb || !studentEmb}
                 onClick={handleRunAssessment}
                 className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-5 py-3 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45 transition-colors duration-150"
               >
@@ -709,6 +876,121 @@ export function TeacherAssessView({
             <div className="section-card flex items-center gap-3 border-blue-200 bg-blue-50/75">
               <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
               <div className="text-sm font-medium text-slate-800">{stepLabel}</div>
+            </div>
+          )}
+
+          {reviewTaskId && reviewTurns.length > 0 && !processing && (
+            <div className="section-card space-y-4 border-2 border-blue-200 bg-white">
+              <div className="space-y-1 border-b border-slate-100 pb-3">
+                <h3 className="text-base font-bold text-slate-900">
+                  Duyệt &amp; Chỉnh sửa Transcript trước khi chấm điểm
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Nghe lại từng đoạn âm thanh, chỉnh sửa nội dung sai sót, đổi vai Giáo viên/Học viên hoặc xóa lượt nhiễu. Khi bạn bấm &quot;Lưu vào Lịch sử&quot;, toàn bộ đoạn audio và transcript sau duyệt sẽ tự động sẵn sàng cho Admin tải về fine-tune Whisper.
+                </p>
+              </div>
+              <div className="max-h-[540px] space-y-3 overflow-y-auto pr-1">
+                {reviewTurns.map((turn, idx) => {
+                  const isTeacher = turn.role === 'teacher';
+                  const orig = originalReviewMap[turn.turn_id];
+                  const textModified = Boolean(orig && orig.transcript.trim() !== turn.transcript.trim());
+                  const roleModified = Boolean(orig && orig.role !== turn.role);
+                  const isModified = textModified || roleModified || Boolean(turn.deleted);
+                  const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
+                  const audioSrc = turn.audio
+                    ? turn.audio.startsWith('/audio/') && cleanApi
+                      ? `${cleanApi}${turn.audio}`
+                      : turn.audio
+                    : undefined;
+
+                  return (
+                    <div
+                      key={turn.turn_id}
+                      className={`rounded-2xl border p-3.5 transition ${
+                        turn.deleted
+                          ? 'border-slate-200 bg-slate-100/70 opacity-60'
+                          : isTeacher
+                            ? 'border-blue-200 bg-blue-50/40'
+                            : 'border-sky-200 bg-white'
+                      }`}
+                    >
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-slate-400">#{idx + 1}</span>
+                          <button
+                            type="button"
+                            disabled={Boolean(turn.deleted)}
+                            onClick={() => handleUpdateReviewTurn(turn.turn_id, { role: isTeacher ? 'student' : 'teacher' })}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-bold ${
+                              isTeacher
+                                ? 'border-blue-300 bg-blue-100 text-blue-800'
+                                : 'border-emerald-300 bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            <ArrowLeftRight className="h-3 w-3" />
+                            {isTeacher ? 'Giáo viên (T)' : 'Học viên (S)'}
+                          </button>
+                          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600">
+                            {formatTimeSec(turn.start_sec)} – {formatTimeSec(turn.end_sec)}
+                          </span>
+                          {textModified && !turn.deleted && (
+                            <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                              Đã sửa
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {isModified && (
+                            <button
+                              type="button"
+                              onClick={() => handleResetReviewTurn(turn.turn_id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+                            >
+                              <RotateCcw className="h-3 w-3" /> Khôi phục
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateReviewTurn(turn.turn_id, { deleted: !turn.deleted })}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+                          >
+                            <Trash2 className="h-3 w-3" /> {turn.deleted ? 'Hiện lại' : 'Xóa'}
+                          </button>
+                        </div>
+                      </div>
+                      {audioSrc && (
+                        <audio controls preload="none" src={audioSrc} className="mb-2 h-8 w-full" />
+                      )}
+                      <textarea
+                        rows={2}
+                        disabled={Boolean(turn.deleted)}
+                        value={turn.transcript}
+                        onChange={(e) => handleUpdateReviewTurn(turn.turn_id, { transcript: e.target.value })}
+                        className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none disabled:bg-slate-100"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  disabled={confirmingReview}
+                  onClick={handleCancelReview}
+                  className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Hủy phiên duyệt
+                </button>
+                <button
+                  type="button"
+                  disabled={confirmingReview}
+                  onClick={handleConfirmReview}
+                  className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {confirmingReview ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                  Xác nhận &amp; Chấm điểm
+                </button>
+              </div>
             </div>
           )}
 
