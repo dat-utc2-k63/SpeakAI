@@ -162,7 +162,9 @@ function buildExaminerSystemPrompt(taskType = ''): string {
   }
 
   return `Giám khảo IELTS Speaking chính thức (thang điểm thật 1.0-9.0, 1 chữ số thập phân; PR đã đo sẵn, không tính score_total).
-QUY TẮC VĂN NÓI BẮT BUỘC: ĐÂY LÀ BẢN CHÉP LỜI VĂN NÓI (ASR TRANSCRIPT). TUYỆT ĐỐI KHÔNG bắt lỗi và KHÔNG nhận xét về viết hoa/viết thường, dấu câu (dấu chấm, dấu phẩy, dấu chấm hỏi, dấu ba chấm), khoảng trắng, dấu gạch nối đánh vần (S-O-P-H-I-A), hay cách viết số (8 vs eight). CHỈ bắt lỗi ngữ pháp văn nói thật sự (thiếu mạo từ/số nhiều/động từ to-be, sai chia động từ, sai đại từ, dùng sai từ loại, thiếu chủ ngữ/động từ).
+QUY TẮC VĂN NÓI BẮT BUỘC: ĐÂY LÀ BẢN CHÉP LỜI VĂN NÓI (ASR TRANSCRIPT). TUYỆT ĐỐI KHÔNG bắt lỗi và KHÔNG nhận xét về viết hoa/viết thường, dấu câu (dấu chấm, dấu phẩy, dấu chấm hỏi, dấu ba chấm), khoảng trắng, dấu gạch nối đánh vần (S-O-P-H-I-A), hay cách viết số (8 vs eight).
+KHÔNG quy từ đệm (uh, um, er, erm, hmm), lặp từ/lặp chữ hoặc tự sửa lời (ví dụ "I like like", "tur turco", "D-D-U-C") thành lỗi ngữ pháp trong grammar_errors — đó là lỗi độ trôi chảy (FC). Trong feedback_summary hãy nhận xét rõ về ngập ngừng/từ đệm/lặp từ nếu có.
+CHỈ bắt lỗi ngữ pháp văn nói thật sự (thiếu mạo từ/số nhiều/động từ to-be, sai chia động từ, sai đại từ, dùng sai từ loại, thiếu chủ ngữ/động từ).
 Mốc điểm IELTS Speaking thật:
 - 2.0-3.0: không thành câu / từ đơn rời rạc / lạc đề.
 - 3.0-4.5 (A1-A2): câu trả lời ngắn kiểu học thuộc (3-10 từ), ít mở rộng ý, ngập ngừng, từ vựng cơ bản lặp lại, câu đơn và còn lỗi ngữ pháp nền tảng.
@@ -225,6 +227,19 @@ const SPOKEN_NUMBER_WORDS: Record<string, string> = {
 const FORMATTING_COMPLAINT_RE =
   /(viết\s*hoa|chữ\s*hoa|viết\s*thường|dấu\s*câu|dấu\s*chấm|dấu\s*phẩy|dấu\s*hỏi|dấu\s*chấm\s*than|dấu\s*gạch\s*nối|dấu\s*ba\s*chấm|khoảng\s*trắng|capitaliz|uppercase|lowercase|punctuation|hyphen|question\s*mark|period|full\s*stop|comma)/i;
 
+const FILLER_TOKENS = new Set(['uh', 'um', 'er', 'erm', 'hmm', 'mm', 'ah', 'oh']);
+
+function stripDisfluenciesForCompare(normText: string): string {
+  const toks = normText.split(/\s+/).filter(Boolean).filter((t) => !FILLER_TOKENS.has(t));
+  const dedup: string[] = [];
+  for (const tok of toks) {
+    if (dedup.length === 0 || dedup[dedup.length - 1] !== tok) {
+      dedup.push(tok);
+    }
+  }
+  return dedup.join(' ');
+}
+
 function normalizeSpokenForCompare(text: string): string {
   return (text || '')
     .toLowerCase()
@@ -266,6 +281,10 @@ export function filterSpokenGrammarErrors(
     const normFix = normalizeSpokenForCompare(fixText);
     // Drop pure capitalization / punctuation / spacing / hyphen / digit-formatting diffs
     if (normErr && normErr === normFix) continue;
+    // Drop pure filler removals (uh/um/er/hmm) and pure word/letter repetition dedups (belong in FC, not GRA)
+    const disflErr = stripDisfluenciesForCompare(normErr);
+    const disflFix = stripDisfluenciesForCompare(normFix);
+    if (disflErr && disflErr === disflFix) continue;
     // Drop explanations that only complain about capitalization/punctuation unless words clearly changed in grammar
     if (FORMATTING_COMPLAINT_RE.test(expl) && normErr.replace(/\s+/g, '') === normFix.replace(/\s+/g, '')) {
       continue;
@@ -596,7 +615,7 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
 }
 
 function buildDialogueExaminerSystemPrompt(hasBeIelts4: boolean): string {
-  const spokenRule = `QUY TẮC VĂN NÓI BẮT BUỘC: Đây là bản chép lời NÓI (ASR transcript). TUYỆT ĐỐI KHÔNG bắt lỗi và KHÔNG nhận xét về viết hoa/viết thường, dấu câu (dấu chấm, dấu phẩy, dấu chấm hỏi, dấu ba chấm), khoảng trắng, dấu gạch nối đánh vần (S-O-P-H-I-A), hay cách viết số (8 vs eight). CHỈ bắt lỗi ngữ pháp văn nói thật sự (thiếu mạo từ/số nhiều/động từ to-be, sai hòa hợp chủ-vị/đại từ, sai từ loại, thiếu chủ ngữ/động từ).`;
+  const spokenRule = `QUY TẮC VĂN NÓI BẮT BUỘC: Đây là bản chép lời NÓI (ASR transcript). TUYỆT ĐỐI KHÔNG bắt lỗi và KHÔNG nhận xét về viết hoa/viết thường, dấu câu (dấu chấm, dấu phẩy, dấu chấm hỏi, dấu ba chấm), khoảng trắng, dấu gạch nối đánh vần (S-O-P-H-I-A), hay cách viết số (8 vs eight). KHÔNG quy từ đệm (uh, um, er, erm, hmm), lặp từ/lặp chữ hoặc tự sửa lời (ví dụ "I like like", "tur turco", "D-D-U-C", "K-H-A-A-O-A") thành lỗi ngữ pháp trong grammar_errors — đây là lỗi độ trôi chảy (FC), KHÔNG phải lỗi ngữ pháp (GRA). Trong conversation_summary và communication_tips, hãy nhận xét rõ về ngập ngừng, từ đệm, lặp từ, ngắt nghỉ dài và các lượt giáo viên (T) phải xen vào nhắc/hỏi lại/gợi ý ngắn để học viên hoàn thành câu (nếu có). CHỈ đưa vào grammar_errors những lỗi ngữ pháp văn nói thật sự (thiếu mạo từ/số nhiều/động từ to-be, sai hòa hợp chủ-vị/đại từ, sai từ loại, thiếu chủ ngữ/động từ).`;
   const sharedRules = `CHỈ đánh giá lượt S (KHÔNG bắt lỗi T). turn_index khớp số dòng (1-based) của S; error_text trích nguyên văn từ S (không lỗi -> []). ${spokenRule}
 Trả JSON:`;
 
