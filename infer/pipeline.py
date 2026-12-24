@@ -1080,10 +1080,11 @@ class SpeakingPipeline:
             seg_beam = int((self._asr_cfg or {}).get("teacher_beam_size", 2))
             seg_temp = (0.0,)
         default_prompt = self._get_default_whisper_prompt(is_student=is_student)
+        use_ctx_prompt = bool((self._asr_cfg or {}).get("use_teacher_context_prompt", False))
 
         for seg in segments:
             s_prompt = default_prompt
-            if teacher_sentences and is_student:
+            if use_ctx_prompt and teacher_sentences and is_student:
                 s_prompt = _resolve_preceding_question_prompt(
                     teacher_sentences,
                     float(seg.get("start_sec", 0.0)),
@@ -1282,7 +1283,11 @@ class SpeakingPipeline:
                         stitched = torch.cat([c_wav, silence, n_wav], dim=1)
                         save_audio_file(comb_path, stitched, sr)
 
-                        merge_context = _resolve_preceding_question_prompt(teacher_sentences, float(s_time)) or default_prompt
+                        merge_context = (
+                            _resolve_preceding_question_prompt(teacher_sentences, float(s_time)) or default_prompt
+                            if use_ctx_prompt
+                            else default_prompt
+                        )
 
                         meta = transcribe_audio_with_meta(comb_path, asr_config=self._asr_cfg, prompt=merge_context)
                         m_clean = meta.get("text", "").strip()
@@ -2022,7 +2027,7 @@ class SpeakingPipeline:
                         "sentences": [],
                         "sentence_count": 0,
                         "transcript": "",
-                        "scores": {"total": 0.0, "p": 0.0, "fc": 0.0},
+                        "scores": {"total": 1.0, "p": 1.0, "fc": 1.0},
                         "message": f"{role}: Không phát hiện tiếng người trong bản ghi âm (VAD)",
                     }
                     return {
@@ -2114,14 +2119,17 @@ class SpeakingPipeline:
                 "path": str(audio),
             }]
 
-        # Practice mode context prompt
+        # Practice mode context prompt (only used when use_teacher_context_prompt is enabled;
+        # fine-tuned Whisper was trained without initial_prompt to avoid OOD uppercase prompt bias)
+        use_ctx_prompt = bool((self._asr_cfg or {}).get("use_teacher_context_prompt", False))
         practice_prompt = None
-        if reference_text and reference_text.strip():
-            practice_prompt = build_context_prompt_for_turn(reference_text.strip())
-        elif task_type:
-            practice_prompt = build_context_prompt_for_turn(f"Practice topic: {task_type}")
-        if not practice_prompt:
-            practice_prompt = self._get_default_whisper_prompt(is_student=True)
+        if use_ctx_prompt:
+            if reference_text and reference_text.strip():
+                practice_prompt = build_context_prompt_for_turn(reference_text.strip())
+            elif task_type:
+                practice_prompt = build_context_prompt_for_turn(f"Practice topic: {task_type}")
+            if not practice_prompt:
+                practice_prompt = self._get_default_whisper_prompt(is_student=True)
 
         # ── Step 1: ASR Transcription Only (Single-Pass, no premature WavLM/L2-MDD) ──
         t_asr_start = time.perf_counter()
@@ -2226,7 +2234,10 @@ class SpeakingPipeline:
                             save_audio_file(comb_path, stitched, sr_m)
 
                             meta = transcribe_audio_with_meta(
-                                comb_path, asr_config=self._asr_cfg, prompt=practice_prompt
+                                comb_path,
+                                asr_config=self._asr_cfg,
+                                prompt=practice_prompt,
+                                word_timestamps=False,
                             )
                             m_clean = meta.get("text", "").strip()
                             m_raw = meta.get("raw_text", "").strip()
@@ -2244,6 +2255,11 @@ class SpeakingPipeline:
                                     "alt_transcript": "" if m_is_vi else m_alt,
                                     "is_vietnamese": m_is_vi,
                                     "language": "vi" if m_is_vi else m_lang,
+                                    "pause_count": int(meta.get("pause_count", 0) or 0),
+                                    "max_pause_sec": float(meta.get("max_pause_sec", 0.0) or 0.0),
+                                    "total_pause_sec": float(meta.get("total_pause_sec", 0.0) or 0.0),
+                                    "speech_wpm": float(meta.get("speech_wpm", 0.0) or 0.0),
+                                    "pause_annotated": str(meta.get("pause_annotated") or ""),
                                 }
                                 idx_m += 1
                                 continue
@@ -2261,7 +2277,7 @@ class SpeakingPipeline:
         for cand in candidates:
             cand["teacher_prompt"] = prompt_ctx
 
-        if candidates and self.config.get("asr_correction", {}).get("enabled", True):
+        if candidates and (self.config.get("asr_correction") or {}).get("enabled", False):
             try:
                 corrector = AsrErrorCorrector(enable_llm=True)
                 asr_inputs = [
@@ -2283,33 +2299,10 @@ class SpeakingPipeline:
                 print(f"[{role}] AsrErrorCorrector practice notice: {asr_corr_err}")
         t_asr_corr = time.perf_counter() - t_asr_corr_start
 
-        # ── Step 4 + 5 (Parallelized): Overlap DeepSeek V4.1 Flash (deepseek-flash) LLM batch with GPU WavLM+L2-MDD ──
+        # ── Step 4: Acoustic Scoring (WavLM + SpeechOcean762 + L2-MDD) ──
+        # Note: Practice / Mock Test skips backend call_single_llm_assessment so frontend
+        # evaluateAnswerWithLlm remains the single LLM source (no duplicate token/latency cost).
         elig_cfg = self.config.get("eligibility") or {}
-        llm_future = None
-        llm_pool = None
-        if candidates:
-            eligible_for_llm: List[Dict[str, Any]] = []
-            for cand in candidates:
-                tr = cand.get("transcript", "").strip()
-                if self._lang_id_cfg.get("enabled", False) and cand.get("is_vietnamese", False):
-                    continue
-                ok_el, _ = check_scoring_eligibility(tr, cand.get("duration_sec", 0.0), config=elig_cfg)
-                if ok_el and tr:
-                    eligible_for_llm.append({
-                        "index": cand["index"],
-                        "transcript": tr,
-                        "teacher_prompt": prompt_ctx,
-                        "scored": True,
-                    })
-            if eligible_for_llm:
-                try:
-                    from infer.hybrid_nlp_scorer import call_single_llm_assessment
-                    nlp_timeout = int((self.config.get("nlp_scoring") or {}).get("llm_timeout_sec", 60))
-                    llm_pool = ThreadPoolExecutor(max_workers=1)
-                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm, timeout=nlp_timeout)
-                except Exception as llm_spawn_err:
-                    print(f"[{role}] Practice parallel LLM spawn notice: {llm_spawn_err}", flush=True)
-
         self.ensure_stage("score")
         t_gpu_start = time.perf_counter()
         sentences: List[Dict[str, Any]] = []
@@ -2356,6 +2349,11 @@ class SpeakingPipeline:
                     "language": "en",
                     "eligibility_reason": "scored",
                     "teacher_prompt": prompt_ctx,
+                    "pause_count": int(cand.get("pause_count", 0) or 0),
+                    "max_pause_sec": float(cand.get("max_pause_sec", 0.0) or 0.0),
+                    "total_pause_sec": float(cand.get("total_pause_sec", 0.0) or 0.0),
+                    "speech_wpm": float(cand.get("speech_wpm", 0.0) or 0.0),
+                    "pause_annotated": str(cand.get("pause_annotated") or ""),
                     **track,
                 })
             except Exception as assess_err:
@@ -2367,31 +2365,10 @@ class SpeakingPipeline:
                 sentences.append(u)
         t_gpu = time.perf_counter() - t_gpu_start
 
-        # ── Step 6: Holistic FC/LR/GRA Evaluation (collect overlapped LLM + Local NLP) ──
-        t_nlp_start = time.perf_counter()
-        precomputed_llm = None
-        if llm_future is not None:
-            try:
-                precomputed_llm = llm_future.result()
-            except Exception as llm_res_err:
-                print(f"[{role}] Practice parallel LLM result notice: {llm_res_err}", flush=True)
-            finally:
-                if llm_pool is not None:
-                    llm_pool.shutdown(wait=False)
-
-        if sentences:
-            try:
-                from infer.hybrid_nlp_scorer import evaluate_conversation_linguistics
-                sentences = evaluate_conversation_linguistics(
-                    sentences, precomputed_llm_results=precomputed_llm
-                )
-            except Exception as he:
-                print(f"[{role}] Hybrid NLP/LLM practice scoring notice: {he}", flush=True)
-        t_nlp = time.perf_counter() - t_nlp_start
         t_prac_total = time.perf_counter() - t_prac_start
         print(
             f"[Perf][practice] Clip={t_clip:.2f}s | ASR={t_asr:.2f}s | Merge={t_merge:.2f}s | "
-            f"ASR-Corr={t_asr_corr:.2f}s | WavLM+L2MDD={t_gpu:.2f}s | LLM+NLP-Wait={t_nlp:.2f}s | Total={t_prac_total:.2f}s",
+            f"ASR-Corr={t_asr_corr:.2f}s | WavLM+L2MDD={t_gpu:.2f}s | Total={t_prac_total:.2f}s",
             flush=True,
         )
 
@@ -2403,7 +2380,7 @@ class SpeakingPipeline:
                 "sentences": [],
                 "sentence_count": 0,
                 "transcript": "",
-                "scores": {"total": 0.0, "p": 0.0, "fc": 0.0},
+                "scores": {"total": 1.0, "p": 1.0, "fc": 1.0},
                 "message": f"{role}: không có lượt nói hợp lệ sau nhận diện",
             }
         else:

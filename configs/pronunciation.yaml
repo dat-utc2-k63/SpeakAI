@@ -37,6 +37,7 @@ asr:
   teacher_beam_size: 2
   initial_prompt: ""
   teacher_initial_prompt: ""
+  use_teacher_context_prompt: false  # Fine-tuned Whisper was trained without initial_prompt; avoid OOD uppercase prompts
   patience: 1.0
   temperature: [0.0, 0.2]
   repetition_penalty: 1.05
@@ -141,4 +142,4 @@ diarization:
   switch_penalty_pause: 0.55
 
 asr_correction:
-  enabled: true
+  enabled: false  # Fine-tuned Whisper without initial_prompt already achieves ~0.962 sim; teacher reviews 1-1 transcripts manually

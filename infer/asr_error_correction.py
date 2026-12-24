@@ -123,15 +123,16 @@ def post_llm_chat_completion(
 TIMELINE_SYSTEM_PROMPT = """English ASR post-editor for Teacher (T) and ESL Student (S) lines ("id|T or S|text", optional "[alt: ...]").
 Use full dialogue context (T questions, recaps, and S adjacent turns) to fix ONLY clear Whisper acoustic errors:
 - Secondary decode ("[alt: ...]"): when present, it is an unprompted Whisper decode of the same audio; use it ONLY if it is clearly more intelligible or contextually faithful than the primary text (never pick a more garbled decode, and NEVER output "[alt: ...]").
+- Question-context minimal-pair repair (replaces acoustic initial_prompt): check the immediately preceding T question to resolve a single closely sounding ASR confusion (e.g. when T asks about a specific category/topic and S answers with an example of that category, fix the phonetically similar category word in S's turn, or fix an impossible duplicate clarification "X or X?"). NEVER substitute an unrelated word that does not sound similar, and NEVER copy a number or age from a different question's turn.
 - Teacher-echo repair: if S has a garbled/nonsensical span (or heavily garbled line) and the following T turn directly echoes/recaps what S said (e.g. "you like X because Y"), reconstruct only the corrupted span from phonetic clues + T's echo while keeping S's learner grammar.
 - One-way name-from-spelling: NEVER rewrite a letter-by-letter spelling turn (e.g. "D-U-C.") to match a spoken name. Conversely, when S says "My name is <X>" and immediately answers a spelling question with a clean letter spelling (e.g. "D-U."), replace "<X>" with those spelled letters (capitalized, no hyphens) if "<X>" is an accent/phonetic variant; never replace S's spoken name with a Teacher's misheard name when S's spoken name already matches S's spelled letters.
-- Strict phonetic minimal-pair repair: ONLY replace an impossible/out-of-category word (or impossible duplicate clarification "X or X?") when the fix is BOTH contextually required AND closely phonetically similar to the ASR words. NEVER substitute an unrelated word that does not sound similar, and NEVER copy a number or age from a different question's turn.
-Preserve ALL genuine learner grammar/vocab errors (missing a/an, missing -s, S-V/pronoun mismatch, "My favorite is X", bare adj objects, "..." pauses, plausible word confusions). Never paraphrase or expand.
+- STRICT disfluency preservation: ALWAYS keep spoken fillers ("uh", "um", "er", "erm", "hmm"), false starts, word repetitions (e.g. "I like like", "tur turco"), and hesitant/mistaken letter-by-letter spellings (e.g. "D-D-U-C.", "K-H-A-A-O-A.") verbatim. NEVER delete repeated words/letters or smooth out hesitation.
+Preserve ALL genuine learner grammar/vocab errors (missing a/an, missing -s, S-V/pronoun mismatch, "My favorite is X", bare adj objects, "..." pauses, plausible word confusions). Never paraphrase, expand, or complete truncated fragments using another turn.
 Return JSON of changed turns only: {"corrections":[{"id":1,"text":"..."}]}"""
 
 SEQUENCE_SYSTEM_PROMPT = """English ASR post-editor for [{"id":1,"q":"optional","a":"transcript","alt":"optional"}].
-Use q, optional alt Whisper decode, and context to fix ONLY clear Whisper acoustic errors, homophones, and letter spellings ("A-N-N-A."); never output "[alt: ...]".
-Preserve ALL learner grammar/vocab errors (missing a/an, missing -s, S-V errors, "..." pauses); never paraphrase or expand.
+Use q, optional alt Whisper decode, and context to fix ONLY clear Whisper acoustic errors, homophones/minimal pairs matching q, and letter spelling formatting ("A-N-N-A."); never output "[alt: ...]".
+ALWAYS keep spoken fillers ("uh", "um", "er", "erm", "hmm"), false starts, repeated words, and hesitant/mistaken spelled letters verbatim. Preserve ALL learner grammar/vocab errors (missing a/an, missing -s, S-V errors, "..." pauses); never paraphrase or expand.
 Return JSON of changed turns only: {"corrections":[{"id":1,"text":"..."}]}"""
 
 
@@ -274,12 +275,24 @@ def _is_plausible_correction(
     ):
         return False
 
-    # Spelling-letter preservation guard: never introduce brand-new letters outside primary/alt acoustic decodes
+    # Spelling-letter preservation guard: never introduce brand-new letters outside primary/alt acoustic decodes,
+    # and never silently delete hesitant/repeated letters (strict subsequence of primary spelling)
     if normalize_letter_spelling(orig) is not None and normalize_letter_spelling(cand) is not None:
-        allowed_letters = set(re.findall(r"[A-Z]", orig.upper())) | set(re.findall(r"[A-Z]", (alt or "").upper()))
-        cand_letters = set(re.findall(r"[A-Z]", cand.upper()))
-        if cand_letters - allowed_letters:
+        orig_seq = re.findall(r"[A-Z]", orig.upper())
+        cand_seq = re.findall(r"[A-Z]", cand.upper())
+        allowed_letters = set(orig_seq) | set(re.findall(r"[A-Z]", (alt or "").upper()))
+        if set(cand_seq) - allowed_letters:
             return False
+        if len(cand_seq) < len(orig_seq):
+            it = iter(orig_seq)
+            if all(ch in it for ch in cand_seq):
+                return False
+
+    # Disfluency/filler preservation guard: never delete spoken fillers ('uh', 'um', 'er', 'erm', 'hmm')
+    filler_re = re.compile(r"\b(?:uh+|um+|er+|erm|hmm+)\b", re.I)
+    orig_fillers = len(filler_re.findall(orig))
+    if orig_fillers > 0 and len(filler_re.findall(cand)) < orig_fillers:
+        return False
 
     # Cross-turn number-borrowing guard: block copying a number/age from another student turn
     if other_student_numbers:
