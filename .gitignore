@@ -86,3 +86,6 @@ tests/cache/
 whisper_data/
 docs/
 kaggle training/
+.agent/
+GEMINI.md
+projects/

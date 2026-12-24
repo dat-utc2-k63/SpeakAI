@@ -30,6 +30,7 @@ SEED = 42
 SOURCE_TAG = "speakai_conv"
 
 AUDIO_SRC_DIR = REPO_ROOT / "test-audio" / "data_AI_Speaking" / "audio_2_nguoi"
+AUDIO_NEW_SRC_DIR = REPO_ROOT / "test-audio" / "data_AI_Speaking" / "audio_tung_nguoi_new"
 OUT_BASE_DIR = REPO_ROOT / "whisper_data" / SOURCE_TAG
 OUT_AUDIO_DIR = OUT_BASE_DIR / "audio"
 OUT_META_PATH = OUT_BASE_DIR / "metadata.jsonl"
@@ -198,6 +199,170 @@ CONVERSATIONS: Dict[str, Tuple[str, List[Tuple[int, str, float, float, str]]]] =
             (31, "teacher", 86.05, 91.55, "okay very good you like lion because it's strong okay thank you so much vinh goodbye"),
         ],
     ),
+    # --- 6 new 1-1 conversations from audio_tung_nguoi_new (verified via native audio + TwoSpeakerSplitter) ---
+    "khoa_new": (
+        "Khoa.mp3",
+        [
+            (1, "teacher", 0.10, 1.85, "hello"),
+            (2, "student", 1.85, 4.00, "hello"),
+            (3, "teacher", 4.00, 5.45, "how are you today"),
+            (4, "student", 5.45, 6.75, "i'm good"),
+            (5, "teacher", 6.75, 9.05, "oh and what is your name"),
+            (6, "student", 9.20, 10.90, "my name is khoa"),
+            (7, "teacher", 10.90, 14.00, "khoa so what are you wearing today"),
+            (8, "student", 14.00, 20.80, "i wearing i'm wearing white t shirt and white shorts"),
+            (9, "teacher", 20.80, 23.95, "okay and what is your favorite uh food"),
+            (10, "student", 23.95, 27.00, "my favorite food is rice"),
+            (11, "teacher", 27.00, 29.85, "mm what is your favorite drinks"),
+            (12, "student", 29.85, 33.70, "my favorite drinks is orange juice"),
+            (13, "teacher", 33.70, 39.35, "orange juice how many people are there in your family"),
+            (14, "student", 39.35, 42.45, "there are five people in my family"),
+            (15, "teacher", 42.45, 44.95, "mm and who are they"),
+            (16, "student", 44.95, 51.30, "my grandma my aunt my mother my sister and me"),
+            (17, "teacher", 51.30, 55.60, "mm okay and do you like cats"),
+            (18, "student", 55.60, 58.05, "yes i do"),
+            (19, "teacher", 58.05, 60.75, "and why do you like cat"),
+            (20, "student", 60.75, 64.80, "i like cat because it's cute"),
+            (21, "teacher", 64.80, 67.25, "okay very good goodbye"),
+            (22, "student", 67.40, 68.00, "goodbye"),
+        ],
+    ),
+    "kim": (
+        "Kim.mp3",
+        [
+            (1, "teacher", 0.05, 2.25, "hello"),
+            (2, "student", 2.25, 3.00, "hello"),
+            (3, "teacher", 3.00, 4.65, "how are you today"),
+            (4, "student", 4.65, 6.15, "i'm fine thank you"),
+            (5, "teacher", 6.15, 8.15, "oh by the way what is your name"),
+            (6, "student", 8.15, 9.50, "my name is kim"),
+            (7, "teacher", 9.50, 13.15, "hi kim what are you wearing today kim"),
+            (8, "student", 13.15, 21.15, "i wearing a orange t shirt and a blue short"),
+            (9, "teacher", 21.15, 22.75, "okay what's your favorite uh food"),
+            (10, "student", 22.75, 24.40, "my favorite food is pizza"),
+            (11, "teacher", 24.40, 26.90, "what is your favorite drink kim"),
+            (12, "student", 26.90, 29.70, "my favorite drink is lemonade"),
+            (13, "teacher", 29.70, 32.60, "mm and how many people are there in your family"),
+            (14, "student", 32.60, 36.40, "there are four people in my family"),
+            (15, "teacher", 36.40, 41.60, "and who are they kim"),
+            (16, "student", 41.60, 44.90, "mother my mother my father my sister and me"),
+            (17, "teacher", 44.90, 46.85, "mm and by the way kim do you like cats"),
+            (18, "student", 46.85, 52.30, "yes i do"),
+            (19, "teacher", 52.30, 56.45, "mm why do you like cat"),
+            (20, "student", 56.45, 58.90, "because it's so cute"),
+            (21, "teacher", 58.90, 60.85, "okay very good goodbye kim"),
+            (22, "student", 60.85, 64.70, "goodbye teacher"),
+        ],
+    ),
+    "tri": (
+        "Trí.mp3",
+        [
+            # Overlapping "hello everyone / hello" (0.0-1.5s) and loud scream "a!" (33.2-34.5s) excluded.
+            (1, "student", 1.75, 2.95, "hello"),
+            (2, "teacher", 3.00, 4.95, "hi how are you today"),
+            (3, "student", 5.05, 6.85, "i'm good"),
+            (4, "teacher", 6.95, 9.55, "you're good so what's your name"),
+            (5, "student", 9.65, 11.10, "my name is tri"),
+            (6, "teacher", 11.25, 13.70, "right so what are you wearing today tri"),
+            (7, "student", 14.00, 17.30, "i'm wearing orange t shirt and black short"),
+            (8, "teacher", 17.30, 21.15, "all right so what is your favorite uh food"),
+            (9, "student", 21.35, 25.60, "my favorite food is rice and egg"),
+            (10, "teacher", 25.80, 28.90, "what is your favorite drink"),
+            (11, "student", 29.00, 32.80, "my favorite drink is cacao juice"),
+            (12, "teacher", 34.80, 37.30, "how many people are there in your family"),
+            (13, "student", 37.35, 40.50, "there are three people in my family"),
+            (14, "teacher", 40.55, 42.15, "who are they"),
+            (15, "student", 42.20, 46.90, "there are dad mom and me"),
+            (16, "teacher", 47.05, 50.70, "okay do you like cats tri"),
+            (17, "student", 50.70, 52.90, "no no i don't"),
+            (18, "teacher", 52.90, 60.05, "oh and why why you don't like um cats tri"),
+            (19, "student", 60.05, 62.65, "because because it's dangerous"),
+            (20, "teacher", 62.65, 69.00, "dangerous yeah goodbye"),
+        ],
+    ),
+    "truc_anh": (
+        "Trúc Anh.mp3",
+        [
+            (1, "teacher", 0.05, 1.00, "hello"),
+            (2, "student", 1.00, 2.00, "hi"),
+            (3, "teacher", 2.00, 3.75, "how are you today"),
+            (4, "student", 3.75, 6.05, "i'm fine thank you"),
+            (5, "teacher", 6.05, 7.65, "and what's your name"),
+            (6, "student", 7.85, 10.20, "my name is truc anh"),
+            (7, "teacher", 10.20, 15.05, "hi truc anh okay so what are you wearing today truc anh"),
+            (8, "student", 15.05, 21.35, "i wearing pink t shirt and brown skirt"),
+            (9, "teacher", 21.35, 24.90, "okay and what's your favorite uh food"),
+            (10, "student", 24.90, 28.10, "my favorite food is ice cream"),
+            (11, "teacher", 28.10, 30.10, "and what's your favorite drink"),
+            (12, "student", 30.30, 35.80, "my favorite drink is coconut water"),
+            (13, "teacher", 35.80, 38.30, "how many people are there in your family"),
+            (14, "student", 38.60, 42.60, "there are five people in my family"),
+            (15, "teacher", 42.60, 43.65, "who are they"),
+            (16, "student", 43.65, 50.35, "they are my dad my mom my aunt my baby sister and me"),
+            (17, "teacher", 50.35, 53.00, "okay truc anh do you like cats"),
+            (18, "student", 53.00, 54.50, "yes i do"),
+            (19, "teacher", 54.50, 55.80, "why do you like cats"),
+            (20, "student", 55.80, 57.55, "because it's cute"),
+            (21, "teacher", 57.55, 62.65, "cute okay goodbye truc anh"),
+            (22, "student", 62.65, 63.65, "bye"),
+        ],
+    ),
+    "yen": (
+        "Yến.mp3",
+        [
+            # Overlapping greeting "hello / hello teacher" (0.0-2.0s) excluded.
+            (1, "teacher", 2.00, 4.00, "hi how are you today"),
+            (2, "student", 4.00, 5.45, "i'm good and you"),
+            (3, "teacher", 5.45, 10.95, "you're good i'm great thanks for asking and what is your name"),
+            (4, "student", 10.95, 12.10, "my name's yen"),
+            (5, "teacher", 12.10, 16.45, "okay yen so yen what are you wearing today"),
+            (6, "student", 16.45, 22.75, "i'm wearing a pink t shirt and a blue short"),
+            (7, "teacher", 22.75, 28.10, "okay very good so yen what is your favorite uh food"),
+            (8, "student", 28.10, 30.30, "my favorite food is"),
+            (9, "teacher", 30.30, 31.25, "my"),
+            (10, "student", 31.25, 37.00, "my favorite food is fried and chicken"),
+            (11, "teacher", 37.00, 38.60, "fried chicken"),
+            (12, "student", 38.60, 40.00, "fried chicken"),
+            (13, "teacher", 40.00, 43.45, "okay so what is your favorite uh drink"),
+            (14, "student", 43.45, 48.60, "my favorite drink is orange juice"),
+            (15, "teacher", 48.60, 52.15, "all right so how many people are there in your family"),
+            (16, "student", 52.15, 57.45, "there are four people in my family"),
+            (17, "teacher", 57.45, 59.05, "mm and who are they"),
+            (18, "student", 59.05, 67.75, "is mom mama father sister and me"),
+            (19, "teacher", 67.75, 71.45, "okay and yen do you like cats"),
+            (20, "student", 71.45, 73.10, "yes i do"),
+            (21, "teacher", 73.10, 75.20, "mm why do you like cats"),
+            (22, "student", 75.20, 77.90, "because it's cute"),
+            (23, "teacher", 77.90, 81.85, "all right very good goodbye yen see you again"),
+            (24, "student", 81.85, 83.15, "goodbye teacher"),
+        ],
+    ),
+    "duc_new": (
+        "Đức.mp3",
+        [
+            (1, "teacher", 0.05, 3.15, "hello how are you today"),
+            (2, "student", 3.15, 5.85, "i'm fine thank you"),
+            (3, "teacher", 5.85, 7.50, "okay what's your name"),
+            (4, "student", 7.50, 9.40, "my name is duc"),
+            (5, "teacher", 9.40, 11.60, "and what are you wearing today"),
+            (6, "student", 11.60, 12.75, "yes"),
+            (7, "teacher", 12.75, 14.80, "what are you wearing today"),
+            (8, "student", 14.80, 24.25, "i wearing short i wearing black short and green shirt"),
+            (9, "teacher", 24.25, 26.35, "what's your favorite food"),
+            (10, "student", 26.35, 42.55, "my favorite food my favorite food is orange my favorite food is chicken"),
+            (11, "teacher", 42.55, 46.15, "okay and what's your favorite drink"),
+            (12, "student", 46.15, 50.90, "my favorite drink is orange juice"),
+            (13, "teacher", 50.90, 53.65, "how many people are there in your family"),
+            (14, "student", 53.65, 57.40, "there are three people in my family"),
+            (15, "teacher", 57.40, 59.60, "mm who are they"),
+            (16, "student", 59.60, 65.90, "uh mother my mother my father and me"),
+            (17, "teacher", 65.90, 68.30, "okay do you like cats"),
+            (18, "student", 68.30, 69.65, "no i don't"),
+            (19, "teacher", 69.65, 70.70, "why"),
+            (20, "student", 70.70, 73.15, "because it's naughty"),
+            (21, "teacher", 73.15, 76.15, "okay that's all goodbye goodbye"),
+        ],
+    ),
 }
 
 
@@ -220,13 +385,17 @@ def _write_jsonl(path: Path, rows: List[dict]) -> None:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+NEW_CONV_KEYS = {"khoa_new", "kim", "tri", "truc_anh", "yen", "duc_new"}
+
+
 def build_and_merge() -> None:
     OUT_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     all_records: List[dict] = []
     grouped_for_split: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
 
     for conv_key, (filename, turns) in CONVERSATIONS.items():
-        mp3_path = AUDIO_SRC_DIR / filename
+        src_dir = AUDIO_NEW_SRC_DIR if conv_key in NEW_CONV_KEYS else AUDIO_SRC_DIR
+        mp3_path = src_dir / filename
         if not mp3_path.is_file():
             raise FileNotFoundError(f"Missing source audio: {mp3_path}")
 
@@ -261,16 +430,31 @@ def build_and_merge() -> None:
     _write_jsonl(OUT_META_PATH, all_records)
     print(f"[OK] Wrote {len(all_records)} clips & metadata -> {OUT_META_PATH}")
 
-    # Deterministic stratified ~90/10 split by (conversation, role)
+    # Deterministic ~95/5 split across speakai_conv (role-balanced)
     rng = random.Random(SEED)
-    new_train: List[dict] = []
-    new_val: List[dict] = []
+    by_role: Dict[str, List[dict]] = defaultdict(list)
     for key in sorted(grouped_for_split.keys()):
+        role = key[1]
         bucket = list(grouped_for_split[key])
         rng.shuffle(bucket)
-        val_n = max(1, round(len(bucket) * 0.10))
-        new_val.extend(bucket[:val_n])
-        new_train.extend(bucket[val_n:])
+        by_role[role].extend(bucket)
+
+    val_target = max(1, round(len(all_records) * 0.05))
+    role_pools = {r: list(items) for r, items in sorted(by_role.items())}
+    for pool in role_pools.values():
+        rng.shuffle(pool)
+
+    new_val: List[dict] = []
+    new_train: List[dict] = []
+    roles = list(role_pools.keys())
+    idx_role = 0
+    while len(new_val) < val_target and any(role_pools.values()):
+        r = roles[idx_role % len(roles)]
+        idx_role += 1
+        if role_pools[r]:
+            new_val.append(role_pools[r].pop())
+    for pool in role_pools.values():
+        new_train.extend(pool)
 
     existing_train = [r for r in _read_jsonl(TRAIN_JSONL) if r.get("source") != SOURCE_TAG]
     existing_val = [r for r in _read_jsonl(VAL_JSONL) if r.get("source") != SOURCE_TAG]
