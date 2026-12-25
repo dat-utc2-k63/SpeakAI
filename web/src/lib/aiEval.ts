@@ -332,12 +332,27 @@ function fallbackHeuristicEval({
 }): AiEvalResult {
   const words = transcript.trim().split(/\s+/).filter(Boolean);
   const wordCount = words.length;
+  if (wordCount === 0) {
+    return {
+      score_total: 1.0,
+      score_pronunciation: 1.0,
+      score_fluency_coherence: taskType === 'read_aloud' ? null : 1.0,
+      score_lexical: taskType === 'read_aloud' ? null : 1.0,
+      score_grammar: taskType === 'read_aloud' ? null : 1.0,
+      score_context: taskType === 'read_aloud' ? null : 1.0,
+      relevance_level: 'too_short',
+      grammar_errors: [],
+      feedback_summary: 'Không phát hiện giọng nói hợp lệ trong bản ghi âm.',
+      better_expression: '',
+      is_fallback: true,
+    };
+  }
   const rawPron = roundToTenth(
     pronunciationScores.p ??
     pronunciationScores.score_pronunciation ??
     pronunciationScores.accuracy ??
     pronunciationScores.total ??
-    4.0,
+    1.5,
   );
 
   if (taskType === 'read_aloud') {
@@ -362,15 +377,16 @@ function fallbackHeuristicEval({
     pronunciationScores.lr != null &&
     pronunciationScores.gra != null;
 
+  const heuristicBase = wordCount <= 2 ? 1.8 : wordCount <= 4 ? 2.6 : 4.2;
   const scoreContext = hasBackend4Pillars
     ? roundToTenth(pronunciationScores.fc)
-    : roundToTenth(pronunciationScores.fluency ?? (wordCount <= 4 ? 3.5 : 4.5));
+    : roundToTenth(pronunciationScores.fluency ?? heuristicBase);
   const scoreLexical = hasBackend4Pillars
     ? roundToTenth(pronunciationScores.lr)
-    : roundToTenth(wordCount <= 4 ? 3.5 : 4.2);
+    : roundToTenth(heuristicBase);
   const scoreGrammar = hasBackend4Pillars
     ? roundToTenth(pronunciationScores.gra)
-    : roundToTenth(wordCount <= 4 ? 3.5 : 4.2);
+    : roundToTenth(heuristicBase);
 
   const scoreTotal = clampScore((rawPron + scoreContext + scoreLexical + scoreGrammar) / 4, 1.0, 9.0);
   const relevance = wordCount <= 2 ? 'partially_relevant' : 'relevant';

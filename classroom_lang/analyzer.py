@@ -336,9 +336,19 @@ class ClassroomLanguageAnalyzer:
     def _get_transcriber(self) -> Any:
         if self._transcriber is not None:
             return self._transcriber
+        from infer.transcribe import WhisperTranscriber
+
         dtype = "float16" if str(self.device).startswith("cuda") else "int8"
-        self._transcriber = get_transcriber(
+        # Use dedicated stock multilingual Whisper (prefer_finetuned=False) because the
+        # English-only fine-tuned checkpoint collapses <|vi|> LID logits to ~0.
+        self._transcriber = WhisperTranscriber(
+            model_name=self.config.model_name,
+            language="auto",
             device=self.device,
+            torch_dtype=dtype,
+            compute_type=dtype,
+            allowed_languages=["en", "vi"],
+            prefer_finetuned=False,
             asr_config={
                 "engine": "faster-whisper",
                 "model_name": self.config.model_name,
@@ -532,6 +542,8 @@ class ClassroomLanguageAnalyzer:
 
         if hasattr(transcriber, "detect_language_batch"):
             is_cuda = str(getattr(transcriber, "device", self.device)).startswith("cuda") or torch.cuda.is_available()
+            if is_cuda and hasattr(transcriber, "to"):
+                transcriber.to(self.device)
             batch_size = 4
             if is_cuda:
                 batch_size = self.config.lang_id_batch_size_cuda
@@ -554,7 +566,7 @@ class ClassroomLanguageAnalyzer:
                 raw_vi = float(lid.get("raw_vi", p_vi))
                 p_ns = float(lid.get("p_nospeech", 0.0))
 
-                if p_ns > 0.65 and (raw_en + raw_vi) < 0.15:
+                if (raw_en + raw_vi) < 1e-4 or (p_ns > 0.65 and (raw_en + raw_vi) < 0.15):
                     lang = "unknown"
                 elif p_vi > 0.45:
                     lang = "vi"

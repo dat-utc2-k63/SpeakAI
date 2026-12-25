@@ -208,6 +208,8 @@ export interface AssessmentResultJson {
     full_audio?: string;
     scores?: PronunciationScores;
     message?: string;
+    no_valid_speech?: boolean;
+    read_aloud_coverage?: number;
     sentences?: Array<{
       transcript?: string;
       audio?: string;
