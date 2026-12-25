@@ -281,6 +281,7 @@ export function TeacherAssessView({
 
       const evalRes = await evaluateConversationWithAi({
         dialogueTurns: turns,
+        qaGroups: gpuResult.dialogue?.qa_groups,
         pronunciationScores: baseScores,
         gpuUrlFallback: gpuUrl,
       });
@@ -1124,9 +1125,9 @@ export function TeacherAssessView({
 
               <div className="section-card">
                 <h4 className="mb-4 text-sm font-bold text-slate-900">
-                  Chi tiết từng lượt hội thoại ({turns.length})
+                  Chi tiết hội thoại ({analysisResult.dialogue?.qa_groups?.length ? `${analysisResult.dialogue.qa_groups.length} câu hỏi · ${turns.length} lượt` : `${turns.length} lượt`})
                 </h4>
-                <DialogueTimeline turns={turns} />
+                <DialogueTimeline turns={turns} qaGroups={analysisResult.dialogue?.qa_groups} />
               </div>
             </div>
           )}

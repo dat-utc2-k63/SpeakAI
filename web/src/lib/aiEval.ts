@@ -1,6 +1,6 @@
 import { getAccessToken, getPublicRuntimeConfig } from './auth';
 import { APP_CONFIG } from './supabase';
-import type { AiEvalResult, DialogueTurn, PronunciationScores } from './types';
+import type { AiEvalResult, DialogueQaGroup, DialogueTurn, PronunciationScores } from './types';
 
 export const DEFAULT_LLM_ENDPOINT = APP_CONFIG.DEFAULT_LLM_ENDPOINT || 'https://api.deepseek.com/chat/completions';
 export const DEFAULT_LLM_MODEL = APP_CONFIG.DEFAULT_LLM_MODEL || 'deepseek-flash';
@@ -611,7 +611,7 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
 
 function buildDialogueExaminerSystemPrompt(hasBeIelts4: boolean): string {
   const spokenRule = `QUY TẮC VĂN NÓI BẮT BUỘC: Đây là bản chép lời NÓI (ASR transcript). TUYỆT ĐỐI KHÔNG bắt lỗi và KHÔNG nhận xét về viết hoa/viết thường, dấu câu (dấu chấm, dấu phẩy, dấu chấm hỏi, dấu ba chấm), khoảng trắng, dấu gạch nối đánh vần (S-O-P-H-I-A), hay cách viết số (8 vs eight). KHÔNG quy từ đệm (uh, um, er, erm, hmm), lặp từ/lặp chữ hoặc tự sửa lời (ví dụ "I like like", "tur turco", "D-D-U-C", "K-H-A-A-O-A") thành lỗi ngữ pháp trong grammar_errors — đây là lỗi độ trôi chảy (FC), KHÔNG phải lỗi ngữ pháp (GRA). Trong conversation_summary và communication_tips, hãy nhận xét rõ về ngập ngừng, từ đệm, lặp từ, ngắt nghỉ dài và các lượt giáo viên (T) phải xen vào nhắc/hỏi lại/gợi ý ngắn để học viên hoàn thành câu (nếu có). CHỈ đưa vào grammar_errors những lỗi ngữ pháp văn nói thật sự (thiếu mạo từ/số nhiều/động từ to-be, sai hòa hợp chủ-vị/đại từ, sai từ loại, thiếu chủ ngữ/động từ).`;
-  const sharedRules = `CHỈ đánh giá lượt S (KHÔNG bắt lỗi T). turn_index khớp số dòng (1-based) của S; error_text trích nguyên văn từ S (không lỗi -> []). ${spokenRule}
+  const sharedRules = `CHỈ đánh giá lượt S (KHÔNG bắt lỗi T). turn_index khớp ĐÚNG số đứng trước ".S:" (KHÔNG dùng số nhóm Q#); error_text trích nguyên văn từ S (không lỗi -> []). ${spokenRule}
 Trả JSON:`;
 
   if (hasBeIelts4) {
@@ -702,10 +702,12 @@ function fallbackConversationHeuristic({
 
 export async function evaluateConversationWithAi({
   dialogueTurns = [],
+  qaGroups = [],
   pronunciationScores = {},
   gpuUrlFallback = '',
 }: {
   dialogueTurns?: DialogueTurn[];
+  qaGroups?: DialogueQaGroup[];
   pronunciationScores?: Partial<PronunciationScores>;
   gpuUrlFallback?: string;
 }): Promise<AiEvalResult> {
@@ -744,23 +746,51 @@ export async function evaluateConversationWithAi({
     };
   }
 
-  const conversationTranscript = dialogueTurns
-    .map((t, idx) => {
-      const tag = t.role === 'teacher' || t.speaker === 'Teacher' ? 'T' : 'S';
-      const baseText =
-        tag === 'S' && t.pause_annotated && t.pause_annotated.includes('[pause')
-          ? t.pause_annotated.trim()
-          : (t.transcript || '').trim();
-      const extra: string[] = [];
-      if (tag === 'S' && (t.pause_count || 0) > 0) {
-        extra.push(`pause:${t.pause_count}x/${(t.max_pause_sec || 0).toFixed(1)}s`);
-      }
-      if (tag === 'S' && (t.speech_wpm || 0) > 0) {
-        extra.push(`wpm:${Math.round(t.speech_wpm || 0)}`);
-      }
-      return `${idx + 1}.${tag}: ${baseText}${extra.length ? ` (${extra.join(', ')})` : ''}`;
-    })
-    .join('\n');
+  const formatTurnLine = (t: DialogueTurn, idx: number): string => {
+    const tag = t.role === 'teacher' || t.speaker === 'Teacher' ? 'T' : 'S';
+    const baseText =
+      tag === 'S' && t.pause_annotated && t.pause_annotated.includes('[pause')
+        ? t.pause_annotated.trim()
+        : (t.transcript || '').trim();
+    const extra: string[] = [];
+    if (tag === 'S' && (t.pause_count || 0) > 0) {
+      extra.push(`pause:${t.pause_count}x/${(t.max_pause_sec || 0).toFixed(1)}s`);
+    }
+    if (tag === 'S' && (t.speech_wpm || 0) > 0) {
+      extra.push(`wpm:${Math.round(t.speech_wpm || 0)}`);
+    }
+    return `${idx + 1}.${tag}: ${baseText}${extra.length ? ` (${extra.join(', ')})` : ''}`;
+  };
+
+  let conversationTranscript: string;
+  if (Array.isArray(qaGroups) && qaGroups.length > 0) {
+    const covered = new Set<number>();
+    const blocks: string[] = [];
+    for (const grp of qaGroups) {
+      const validIds = (grp.turn_ids || []).filter(
+        (id) => Number.isInteger(id) && id >= 1 && id <= dialogueTurns.length,
+      );
+      if (validIds.length === 0) continue;
+      validIds.forEach((id) => covered.add(id));
+      const tags: string[] = [];
+      if (grp.has_nudge) tags.push('GV nhắc');
+      if (grp.has_hesitation) tags.push('Ngập ngừng');
+      if (grp.scored === false) tags.push('Không chấm');
+      const header = `[Trao đổi${tags.length ? ` | ${tags.join(', ')}` : ''}]`;
+      const lines = validIds.map((id) => formatTurnLine(dialogueTurns[id - 1], id - 1));
+      blocks.push([header, ...lines].join('\n'));
+    }
+    const leftovers = dialogueTurns
+      .map((t, idx) => ({ t, idx }))
+      .filter(({ idx }) => !covered.has(idx + 1))
+      .map(({ t, idx }) => formatTurnLine(t, idx));
+    if (leftovers.length > 0) {
+      blocks.push(['[Khác]', ...leftovers].join('\n'));
+    }
+    conversationTranscript = blocks.join('\n\n');
+  } else {
+    conversationTranscript = dialogueTurns.map((t, idx) => formatTurnLine(t, idx)).join('\n');
+  }
 
   const scoreContextLine = hasBeIelts4
     ? `Scores(1-9): PR=${rawPronTotal.toFixed(1)}, FC=${beFc!.toFixed(1)}, LR=${beLr!.toFixed(1)}, GRA=${beGra!.toFixed(1)}, OV=${(beTotal ?? (rawPronTotal + beFc! + beLr! + beGra!) / 4).toFixed(1)}`

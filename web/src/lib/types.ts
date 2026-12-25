@@ -170,6 +170,22 @@ export interface DialogueTurn {
   was_edited?: boolean;
   asr_before?: string;
   teacher_prompt?: string;
+  qa_group_id?: number;
+}
+
+export interface DialogueQaGroup {
+  group_id: number;
+  question_turn_ids: number[];
+  student_turn_ids: number[];
+  nudge_turn_ids: number[];
+  turn_ids: number[];
+  question_text?: string;
+  combined_student_text?: string;
+  has_nudge?: boolean;
+  has_hesitation?: boolean;
+  scored?: boolean;
+  skip_reason?: string;
+  scores?: PronunciationScores | null;
 }
 
 export interface ReviewTurn {
@@ -211,6 +227,7 @@ export interface AssessmentResultJson {
   };
   dialogue?: {
     turns?: DialogueTurn[];
+    qa_groups?: DialogueQaGroup[];
   };
   turns?: DialogueTurn[];
   overall_transformer_feedback?: {
@@ -371,6 +388,9 @@ export interface GpuHealthData {
   tasks_active?: number;
   gpu_queue_waiting?: number;
   tasks_completed?: number;
+  can_shutdown?: boolean;
+  shutdown_requires_secret?: boolean;
+  shutting_down?: boolean;
   gpu?: {
     available?: boolean;
     device_name?: string;

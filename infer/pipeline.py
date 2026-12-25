@@ -343,6 +343,8 @@ def _serialize_dialogue_turn(s: Dict[str, Any], role: Optional[str] = None) -> D
     }
     if s.get("teacher_prompt"):
         out["teacher_prompt"] = s["teacher_prompt"]
+    if s.get("qa_group_id") is not None:
+        out["qa_group_id"] = int(s["qa_group_id"])
     if s.get("was_edited"):
         out["was_edited"] = True
         if s.get("asr_before"):
@@ -389,14 +391,18 @@ def _make_unscored_turn(
 def _build_dialogue(
     teacher_sentences: List[Dict[str, Any]],
     student_sentences: List[Dict[str, Any]],
+    qa_groups: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Chronological turns combining teacher and student utterances."""
+    """Chronological turns combining teacher and student utterances, plus optional qa_groups."""
     turns: List[Dict[str, Any]] = (
         [_serialize_dialogue_turn(s, role="teacher") for s in teacher_sentences]
         + [_serialize_dialogue_turn(s, role="student") for s in student_sentences]
     )
     turns.sort(key=lambda t: (t.get("start_sec") or 0, 0 if t["role"] == "teacher" else 1))
-    return {"turns": turns}
+    out: Dict[str, Any] = {"turns": turns}
+    if qa_groups:
+        out["qa_groups"] = qa_groups
+    return out
 
 
 def _avg_scores(items: List[Dict[str, Any]]) -> Dict[str, float]:
@@ -411,18 +417,21 @@ def _avg_scores(items: List[Dict[str, Any]]) -> Dict[str, float]:
 
 def _build_summary(
     sentences: List[Dict[str, Any]],
+    qa_groups: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Computes clean summary scores as the natural arithmetic mean of sentence-level criteria."""
-    summary_scores = _avg_scores(sentences)
+    """Computes clean summary scores as the natural arithmetic mean of Q&A groups (or sentences)."""
+    scored_groups = [g for g in (qa_groups or []) if g.get("scored") is True and g.get("scores")]
+    summary_scores = _avg_scores(scored_groups) if scored_groups else _avg_scores(sentences)
     # Mỗi lượt nói (turn) = một dòng — không ghép liền
     lines = [s["transcript"].strip() for s in sentences if s.get("transcript", "").strip()]
     full_transcript = "\n".join(lines)
 
     scored_count = sum(1 for s in sentences if s.get("scored") is True)
     unscored_count = len(sentences) - scored_count
+    effective_scored_count = len(scored_groups) if scored_groups else scored_count
 
     # ── Pure arithmetic mean of the 4 IELTS criteria & overall (unrounded, 1 decimal place) ──
-    if scored_count > 0:
+    if effective_scored_count > 0:
         p = round(summary_scores.get("p", summary_scores.get("score_pronunciation", summary_scores.get("accuracy", 7.0))), 1)
         fc = round(summary_scores.get("fc", summary_scores.get("score_fluency_coherence", summary_scores.get("fluency", 7.0))), 1)
         lr = round(summary_scores.get("lr", summary_scores.get("score_lexical", 7.0)), 1)
@@ -449,13 +458,17 @@ def _build_summary(
             "prosodic": p,
         })
 
-    return {
+    out: Dict[str, Any] = {
         "sentence_count": len(sentences),
         "scored_sentence_count": scored_count,
         "unscored_sentence_count": unscored_count,
         "transcript": full_transcript,
         "scores": summary_scores,
     }
+    if qa_groups:
+        out["qa_group_count"] = len(qa_groups)
+        out["scored_qa_group_count"] = len(scored_groups)
+    return out
 
 
 class SpeakingPipeline:
@@ -1442,32 +1455,62 @@ class SpeakingPipeline:
         elig_cfg = self.config.get("eligibility") or {}
         llm_future = None
         llm_pool = None
+        use_grouped_llm = bool(score and role == "student" and teacher_sentences is not None)
         if score and candidates:
-            eligible_for_llm: List[Dict[str, Any]] = []
-            for cand in candidates:
-                tr = cand.get("transcript", "").strip()
-                if self._lang_id_cfg.get("enabled", False) and cand.get("is_vietnamese", False):
-                    continue
-                ok_el, _ = check_scoring_eligibility(tr, cand.get("duration_sec", 0.0), config=elig_cfg)
-                if ok_el and tr:
-                    eligible_for_llm.append({
-                        "index": cand["index"],
-                        "transcript": tr,
-                        "teacher_prompt": cand.get("teacher_prompt"),
-                        "pause_count": int(cand.get("pause_count", 0) or 0),
-                        "max_pause_sec": float(cand.get("max_pause_sec", 0.0) or 0.0),
-                        "speech_wpm": float(cand.get("speech_wpm", 0.0) or 0.0),
-                        "pause_annotated": str(cand.get("pause_annotated") or ""),
-                        "scored": True,
+            nlp_timeout = int((self.config.get("nlp_scoring") or {}).get("llm_timeout_sec", 60))
+            if use_grouped_llm:
+                student_timeline_items: List[Dict[str, Any]] = []
+                any_eligible = False
+                for cand in candidates:
+                    tr = cand.get("transcript", "").strip()
+                    is_vi_skip = bool(self._lang_id_cfg.get("enabled", False) and cand.get("is_vietnamese", False))
+                    ok_el = False
+                    if not is_vi_skip and tr:
+                        ok_el, _ = check_scoring_eligibility(tr, cand.get("duration_sec", 0.0), config=elig_cfg)
+                    if ok_el:
+                        any_eligible = True
+                    student_timeline_items.append({
+                        **cand,
+                        "eligible": bool(ok_el),
                     })
-            if eligible_for_llm:
-                try:
-                    from infer.hybrid_nlp_scorer import call_single_llm_assessment
-                    nlp_timeout = int((self.config.get("nlp_scoring") or {}).get("llm_timeout_sec", 60))
-                    llm_pool = ThreadPoolExecutor(max_workers=1)
-                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm, timeout=nlp_timeout)
-                except Exception as llm_spawn_err:
-                    print(f"[{role}] Parallel LLM spawn notice: {llm_spawn_err}", flush=True)
+                if any_eligible:
+                    try:
+                        from infer.hybrid_nlp_scorer import (
+                            build_dialogue_timeline,
+                            call_grouped_dialogue_assessment,
+                        )
+                        dialogue_timeline = build_dialogue_timeline(teacher_sentences or [], student_timeline_items)
+                        llm_pool = ThreadPoolExecutor(max_workers=1)
+                        llm_future = llm_pool.submit(
+                            call_grouped_dialogue_assessment, dialogue_timeline, timeout=nlp_timeout
+                        )
+                    except Exception as llm_spawn_err:
+                        print(f"[{role}] Parallel grouped LLM spawn notice: {llm_spawn_err}", flush=True)
+            else:
+                eligible_for_llm: List[Dict[str, Any]] = []
+                for cand in candidates:
+                    tr = cand.get("transcript", "").strip()
+                    if self._lang_id_cfg.get("enabled", False) and cand.get("is_vietnamese", False):
+                        continue
+                    ok_el, _ = check_scoring_eligibility(tr, cand.get("duration_sec", 0.0), config=elig_cfg)
+                    if ok_el and tr:
+                        eligible_for_llm.append({
+                            "index": cand["index"],
+                            "transcript": tr,
+                            "teacher_prompt": cand.get("teacher_prompt"),
+                            "pause_count": int(cand.get("pause_count", 0) or 0),
+                            "max_pause_sec": float(cand.get("max_pause_sec", 0.0) or 0.0),
+                            "speech_wpm": float(cand.get("speech_wpm", 0.0) or 0.0),
+                            "pause_annotated": str(cand.get("pause_annotated") or ""),
+                            "scored": True,
+                        })
+                if eligible_for_llm:
+                    try:
+                        from infer.hybrid_nlp_scorer import call_single_llm_assessment
+                        llm_pool = ThreadPoolExecutor(max_workers=1)
+                        llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm, timeout=nlp_timeout)
+                    except Exception as llm_spawn_err:
+                        print(f"[{role}] Parallel LLM spawn notice: {llm_spawn_err}", flush=True)
 
         if score:
             self.ensure_stage("score")
@@ -1572,12 +1615,21 @@ class SpeakingPipeline:
                 if llm_pool is not None:
                     llm_pool.shutdown(wait=False)
 
+        qa_groups: List[Dict[str, Any]] = []
         if score and sentences:
             try:
-                from infer.hybrid_nlp_scorer import evaluate_conversation_linguistics
-                sentences = evaluate_conversation_linguistics(
-                    sentences, precomputed_llm_results=precomputed_llm
-                )
+                if use_grouped_llm:
+                    from infer.hybrid_nlp_scorer import evaluate_grouped_conversation_linguistics
+                    sentences, qa_groups = evaluate_grouped_conversation_linguistics(
+                        sentences,
+                        teacher_sentences or [],
+                        precomputed_grouped_llm=precomputed_llm,
+                    )
+                else:
+                    from infer.hybrid_nlp_scorer import evaluate_conversation_linguistics
+                    sentences = evaluate_conversation_linguistics(
+                        sentences, precomputed_llm_results=precomputed_llm
+                    )
             except Exception as he:
                 print(f"[{role}] Hybrid NLP/LLM scoring notice: {he}", flush=True)
         t_nlp = time.perf_counter() - t_nlp_start
@@ -1588,13 +1640,16 @@ class SpeakingPipeline:
             flush=True,
         )
 
-        summary = _build_summary(sentences)
-        return {
+        summary = _build_summary(sentences, qa_groups=qa_groups or None)
+        out_speaker: Dict[str, Any] = {
             "role": role,
             "scored": score,
             "sentences": sentences,
             **summary,
         }
+        if qa_groups:
+            out_speaker["qa_groups"] = qa_groups
+        return out_speaker
 
     def _assess_speaker_sentences(
         self,
@@ -1913,7 +1968,11 @@ class SpeakingPipeline:
             for s in teacher.get("sentences", [])
             if (s.get("transcript") or "").strip()
         )
-        dialogue = _build_dialogue(teacher.get("sentences", []), student.get("sentences", []))
+        dialogue = _build_dialogue(
+            teacher.get("sentences", []),
+            student.get("sentences", []),
+            qa_groups=student.get("qa_groups"),
+        )
 
         overall_tf = PronunciationScorer.generate_transformer_feedback(
             scores_pronunciation=student.get("scores", {}),

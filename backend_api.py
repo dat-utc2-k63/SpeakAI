@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import builtins
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -48,11 +49,13 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from env_config import (
     DEFAULT_LLM_ENDPOINT,
     DEFAULT_LLM_MODEL,
     get_llm_api_key,
+    get_secret,
     get_supabase_config,
     get_supabase_service_config,
     load_project_env,
@@ -64,7 +67,55 @@ AUDIO_TEMP_DIR = "/tmp/SpeakAI_Audio"
 MAX_TASK_HISTORY = 100
 
 
-# ── Cloudflare Tunnel ──────────────────────────────────────────────────
+# ── Cloudflare Tunnel & Remote Shutdown Controller ─────────────────────
+_tunnel_process: Optional[subprocess.Popen] = None
+_tunnel_lock = threading.Lock()
+_shutdown_lock = threading.Lock()
+_uvicorn_server: Optional[Any] = None
+_shutdown_event: Optional[threading.Event] = None
+_shutdown_requested: bool = False
+
+
+def stop_cloudflare_tunnel() -> None:
+    """Terminate the active cloudflared subprocess cleanly if running."""
+    global _tunnel_process
+    with _tunnel_lock:
+        proc = _tunnel_process
+        _tunnel_process = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def register_shutdown_controller(
+    server: Any,
+    shutdown_event: Optional[threading.Event] = None,
+) -> threading.Event:
+    """Register Uvicorn server & exit event so Web Admin can stop Kaggle cleanly."""
+    global _uvicorn_server, _shutdown_event, _shutdown_requested
+    with _shutdown_lock:
+        _uvicorn_server = server
+        _shutdown_event = shutdown_event or threading.Event()
+        _shutdown_requested = False
+        return _shutdown_event
+
+
+def _get_shutdown_secret() -> str:
+    val = os.getenv("ADMIN_SHUTDOWN_SECRET", "").strip()
+    if val:
+        return val
+    try:
+        return str(get_secret("ADMIN_SHUTDOWN_SECRET", "") or "").strip()
+    except Exception:
+        return ""
+
+
 def _safe_print(msg: str) -> None:
     """Print without failing on non-UTF-8 consoles (e.g. Windows cp1252)."""
     try:
@@ -174,7 +225,11 @@ def _launch_cloudflared_once(
     found_event.wait(timeout=timeout_sec)
 
     url = url_holder[0] if url_holder else None
-    if url is None and process.poll() is None:
+    if url is not None:
+        stop_cloudflare_tunnel()
+        with _tunnel_lock:
+            _tunnel_process = process
+    elif process.poll() is None:
         try:
             process.terminate()
             process.wait(timeout=3)
@@ -798,6 +853,8 @@ def _clean_turn_item(
         cleaned["eligibility_reason"] = elig
     if item.get("teacher_prompt"):
         cleaned["teacher_prompt"] = str(item["teacher_prompt"])
+    if item.get("qa_group_id") is not None:
+        cleaned["qa_group_id"] = int(item["qa_group_id"])
     if item.get("was_edited"):
         cleaned["was_edited"] = True
         if item.get("asr_before"):
@@ -842,6 +899,27 @@ def _clean_speaker_block(block: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
     return out
 
 
+def _clean_qa_group_item(group: Dict[str, Any]) -> Dict[str, Any]:
+    cleaned: Dict[str, Any] = {
+        "group_id": int(group.get("group_id", 0)),
+        "question_turn_ids": [int(x) for x in (group.get("question_turn_ids") or [])],
+        "student_turn_ids": [int(x) for x in (group.get("student_turn_ids") or [])],
+        "nudge_turn_ids": [int(x) for x in (group.get("nudge_turn_ids") or [])],
+        "turn_ids": [int(x) for x in (group.get("turn_ids") or [])],
+        "question_text": str(group.get("question_text") or ""),
+        "combined_student_text": str(group.get("combined_student_text") or ""),
+        "has_nudge": bool(group.get("has_nudge", False)),
+        "has_hesitation": bool(group.get("has_hesitation", False)),
+        "scored": bool(group.get("scored", False)),
+    }
+    if not cleaned["scored"] and group.get("skip_reason"):
+        cleaned["skip_reason"] = str(group["skip_reason"])
+    scores = _clean_scores_dict(group.get("scores"))
+    if scores:
+        cleaned["scores"] = scores
+    return cleaned
+
+
 def _sanitize_assessment_result(raw_result: Dict[str, Any], public_url: Optional[str]) -> Dict[str, Any]:
     """Produce a lean, frontend-ready assessment response with zero internal/duplicate bloat."""
     student = _clean_speaker_block(raw_result.get("student"))
@@ -849,14 +927,19 @@ def _sanitize_assessment_result(raw_result: Dict[str, Any], public_url: Optional
     mode = raw_result.get("mode", "single_speaker" if teacher is None else "teacher_student")
     include_audio = mode != "single_speaker"
 
-    raw_turns = (raw_result.get("dialogue") or {}).get("turns") or []
+    raw_dialogue = raw_result.get("dialogue") or {}
+    raw_turns = raw_dialogue.get("turns") or []
     cleaned_turns = [_clean_turn_item(t, public_url, include_audio=include_audio) for t in raw_turns]
+    dialogue_out: Dict[str, Any] = {"turns": cleaned_turns}
+    raw_qa_groups = raw_dialogue.get("qa_groups") or []
+    if isinstance(raw_qa_groups, list) and raw_qa_groups:
+        dialogue_out["qa_groups"] = [_clean_qa_group_item(g) for g in raw_qa_groups if isinstance(g, dict)]
 
     out: Dict[str, Any] = {
         "mode": mode,
         "duration_sec": round(float(raw_result.get("duration_sec") or 0.0), 2),
         "student": student,
-        "dialogue": {"turns": cleaned_turns},
+        "dialogue": dialogue_out,
     }
     if raw_result.get("transcript_reviewed"):
         out["transcript_reviewed"] = True
@@ -1514,6 +1597,65 @@ def health_check():
         "tasks_completed": completed_tasks,
         "tasks_error": error_tasks,
         "public_url": PUBLIC_URL,
+        "can_shutdown": bool(_uvicorn_server is not None or _shutdown_event is not None),
+        "shutdown_requires_secret": bool(_get_shutdown_secret()),
+        "shutting_down": bool(_shutdown_requested),
+    })
+
+
+@app.post("/admin/shutdown")
+async def admin_shutdown_api(
+    request: Request,
+    x_shutdown_secret: Optional[str] = Header(None),
+    user: dict = Depends(require_active_user),
+):
+    """Stop the Kaggle GPU server & Cloudflare tunnel cleanly from Web Admin (exit code 0)."""
+    global _shutdown_requested
+    if user.get("role") != "admin":
+        return JSONResponse(
+            {"success": False, "error": "Chỉ Quản trị viên (Admin) mới có quyền dừng máy chủ GPU."},
+            status_code=403,
+        )
+
+    expected_secret = _get_shutdown_secret()
+    if expected_secret:
+        provided = (x_shutdown_secret or "").strip()
+        if not provided:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    provided = str(body.get("secret") or "").strip()
+            except Exception:
+                provided = ""
+        if not provided or not hmac.compare_digest(provided, expected_secret):
+            return JSONResponse(
+                {"success": False, "error": "Mã bí mật dừng máy chủ không đúng."},
+                status_code=403,
+            )
+
+    with _shutdown_lock:
+        srv = _uvicorn_server
+        ev = _shutdown_event
+        if srv is None and ev is None:
+            return JSONResponse(
+                {"success": False, "error": "Máy chủ hiện không hỗ trợ tắt từ xa."},
+                status_code=501,
+            )
+        _shutdown_requested = True
+
+    def _delayed_shutdown() -> None:
+        # Allow the 200 OK HTTP response to flush cleanly back through Cloudflare Tunnel
+        time.sleep(1.0)
+        if ev is not None:
+            ev.set()
+        if srv is not None:
+            srv.should_exit = True
+        stop_cloudflare_tunnel()
+
+    threading.Thread(target=_delayed_shutdown, daemon=True).start()
+    return JSONResponse({
+        "success": True,
+        "message": "Đã nhận lệnh dừng máy chủ GPU. Notebook Kaggle sẽ kết thúc an toàn sau vài giây.",
     })
 
 
@@ -1547,18 +1689,26 @@ if __name__ == "__main__":
         _safe_print("⚡ Phát hiện môi trường Jupyter / Kaggle (active event loop).")
         config = uvicorn.Config(app=app, host="0.0.0.0", port=8000, log_level="info")
         server = uvicorn.Server(config)
+        shutdown_event = register_shutdown_controller(server, threading.Event())
         server_thread = threading.Thread(target=server.run, daemon=True)
         server_thread.start()
         time.sleep(1.5)
         PUBLIC_URL = start_cloudflare_tunnel(8000)
         _announce_tunnel(PUBLIC_URL)
-        _safe_print(f"🚀 FastAPI Server đang chạy trên cổng 8000 (Public: {PUBLIC_URL})! Nhấn nút Stop / Interrupt cell để dừng.")
+        _safe_print(f"🚀 FastAPI Server đang chạy trên cổng 8000 (Public: {PUBLIC_URL})! Nhấn nút Stop trên Web Admin để dừng sạch.")
         try:
-            while server_thread.is_alive():
-                time.sleep(1)
+            while server_thread.is_alive() and not shutdown_event.is_set():
+                time.sleep(0.5)
+            if shutdown_event.is_set():
+                _safe_print("\n🛑 Đã nhận lệnh dừng từ Web Admin — đang tắt server & tunnel an toàn...")
+                server.should_exit = True
+                stop_cloudflare_tunnel()
+                server_thread.join(timeout=8)
+                _safe_print("✅ Máy chủ đã dừng sạch sẽ.")
         except KeyboardInterrupt:
             print("\nĐang tắt FastAPI Server...")
             server.should_exit = True
+            stop_cloudflare_tunnel()
             server_thread.join(timeout=5)
     else:
         PUBLIC_URL = start_cloudflare_tunnel(8000)

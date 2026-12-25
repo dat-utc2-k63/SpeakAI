@@ -22,6 +22,7 @@ import {
   Mic,
   Pencil,
   PieChart,
+  Power,
   Presentation,
   RefreshCw,
   School,
@@ -52,6 +53,7 @@ import {
   adminResetUserPassword,
   adminUpdateUser,
   deleteUserByAdmin,
+  getAccessToken,
   updateGlobalGpuUrl,
 } from '@/lib/auth';
 import { setRuntimeGpuUrl } from '@/lib/aiEval';
@@ -130,6 +132,11 @@ export function AdminDashboard({
   const [gpuModalOpen, setGpuModalOpen] = useState(false);
   const [gpuUrlDraft, setGpuUrlDraft] = useState(gpuUrl);
   const [savingGpuUrl, setSavingGpuUrl] = useState(false);
+
+  // Remote Kaggle Shutdown Modal
+  const [shutdownModalOpen, setShutdownModalOpen] = useState(false);
+  const [shutdownSecret, setShutdownSecret] = useState('');
+  const [shuttingDown, setShuttingDown] = useState(false);
 
   // TAB: USERS (paginated)
   const [userSearch, setUserSearch] = useState('');
@@ -793,6 +800,51 @@ export function AdminDashboard({
     }
   };
 
+  const handleShutdownGpuServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = gpuUrl.trim().replace(/\/+$/, '');
+    if (!clean) {
+      showToast('Chưa có đường dẫn máy chủ GPU.', 'danger');
+      return;
+    }
+    setShuttingDown(true);
+    try {
+      const token = await getAccessToken();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-User-Role': 'admin',
+      };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const secretTrimmed = shutdownSecret.trim();
+      if (secretTrimmed) headers['X-Shutdown-Secret'] = secretTrimmed;
+
+      const res = await fetch(`${clean}/admin/shutdown`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(secretTrimmed ? { secret: secretTrimmed } : {}),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+        detail?: string;
+      };
+      if (!res.ok || json.success === false) {
+        throw new Error(json.error || json.detail || `Không thể gửi lệnh dừng (HTTP ${res.status}).`);
+      }
+
+      setShutdownModalOpen(false);
+      setShutdownSecret('');
+      setHealthData(null);
+      setHealthError('Đã gửi lệnh dừng máy chủ GPU (Kaggle). Phiên Kaggle sẽ kết thúc an toàn trong vài giây.');
+      showToast('Đã gửi lệnh dừng máy chủ GPU! Notebook Kaggle sẽ tự kết thúc an toàn (Succeeded).', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Lỗi gửi lệnh dừng máy chủ GPU', 'danger');
+    } finally {
+      setShuttingDown(false);
+    }
+  };
+
   if (overviewLoading && !overviewStats && activeTab === 'overview') {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-slate-500">
@@ -1145,17 +1197,32 @@ export function AdminDashboard({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setGpuUrlDraft(gpuUrl);
-                  setGpuModalOpen(true);
-                }}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 transition"
-              >
-                <Link2 className="h-4 w-4" />
-                Cập nhật kết nối chấm điểm
-              </button>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGpuUrlDraft(gpuUrl);
+                    setGpuModalOpen(true);
+                  }}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 transition"
+                >
+                  <Link2 className="h-4 w-4" />
+                  Cập nhật kết nối chấm điểm
+                </button>
+                {healthData?.can_shutdown && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShutdownSecret('');
+                      setShutdownModalOpen(true);
+                    }}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 transition"
+                  >
+                    <Power className="h-4 w-4" />
+                    Dừng máy chủ GPU (Kaggle)
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -2373,6 +2440,68 @@ export function AdminDashboard({
             >
               {savingGpuUrl && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               Lưu &amp; Kiểm tra
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* MODAL: Remote Shutdown Kaggle GPU Server */}
+      <Modal
+        open={shutdownModalOpen}
+        onClose={() => {
+          if (!shuttingDown) setShutdownModalOpen(false);
+        }}
+        maxWidthClass="max-w-lg"
+        title={
+          <span className="flex items-center gap-2 text-rose-700">
+            <Power className="h-5 w-5" />
+            Dừng máy chủ GPU (Kaggle)
+          </span>
+        }
+        subtitle="Tắt an toàn server FastAPI & Cloudflare Tunnel từ Web Admin."
+      >
+        <form onSubmit={handleShutdownGpuServer} className="space-y-4">
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-900">
+            <p className="font-semibold text-amber-800">Lưu ý trước khi dừng:</p>
+            <ul className="mt-1 list-disc space-y-1 pl-4">
+              <li>Notebook Kaggle sẽ tự kết thúc sạch sẽ ở trạng thái <strong>Succeeded</strong> (không cần bấm Cancel, tránh bị đưa vào hàng đợi).</li>
+              <li>Server sẽ dừng ngay sau ~1 giây (các bài đang chấm dở nếu có sẽ bị ngắt).</li>
+              <li>Đường dẫn GPU hiện tại trên Web Admin vẫn được giữ nguyên để bạn dán URL mới vào lần chạy tiếp theo.</li>
+            </ul>
+          </div>
+
+          {healthData?.shutdown_requires_secret && (
+            <div>
+              <label className="mb-1.5 block text-xs font-semibold text-slate-600">
+                Mã bí mật dừng máy chủ (ADMIN_SHUTDOWN_SECRET)
+              </label>
+              <input
+                type="password"
+                required
+                value={shutdownSecret}
+                onChange={(e) => setShutdownSecret(e.target.value)}
+                placeholder="Nhập mã bí mật đã cấu hình trên Kaggle Secrets"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-rose-500 focus:bg-white focus:outline-none"
+              />
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              disabled={shuttingDown}
+              onClick={() => setShutdownModalOpen(false)}
+              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={shuttingDown}
+              className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-rose-500 disabled:opacity-50"
+            >
+              {shuttingDown ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
+              Xác nhận dừng máy chủ
             </button>
           </div>
         </form>

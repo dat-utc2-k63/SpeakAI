@@ -116,6 +116,7 @@ export function AssessmentDetailModal({ assessment, onClose }: AssessmentDetailM
 
   const r = assessment.result_json || {};
   const turns = r.dialogue?.turns || r.turns || [];
+  const qaGroups = r.dialogue?.qa_groups || [];
   const otf = r.overall_transformer_feedback || {};
   const aiEval = r.ai_eval || null;
 
@@ -221,9 +222,11 @@ export function AssessmentDetailModal({ assessment, onClose }: AssessmentDetailM
         <div className="section-card">
           <h4 className="mb-4 flex items-center gap-2 text-sm font-bold text-slate-900">
             <MessageSquareText className="h-4 w-4 text-blue-600" />
-            Chi tiết từng lượt nói ({turns.length})
+            {qaGroups.length > 0
+              ? `Chi tiết hội thoại (${qaGroups.length} câu hỏi · ${turns.length} lượt)`
+              : `Chi tiết từng lượt nói (${turns.length})`}
           </h4>
-          <DialogueTimeline turns={turns} />
+          <DialogueTimeline turns={turns} qaGroups={qaGroups} />
         </div>
       </div>
     </Modal>

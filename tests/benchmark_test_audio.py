@@ -247,10 +247,14 @@ def _align_predicted_turns(
     return aligned
 
 
-def _build_dialogue_feedback_prompt(dialogue_turns: List[Dict[str, Any]], scores: Dict[str, float]) -> Tuple[str, str]:
+def _build_dialogue_feedback_prompt(
+    dialogue_turns: List[Dict[str, Any]],
+    scores: Dict[str, float],
+    qa_groups: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[str, str]:
     sys_prompt = (
         "Giám khảo IELTS Speaking (điểm PR/FC/LR/GRA đã có sẵn, KHÔNG chấm lại). "
-        "CHỈ đánh giá lượt S (KHÔNG bắt lỗi T). turn_index khớp số dòng (1-based) của S; error_text trích nguyên văn từ S (không lỗi -> []). "
+        "CHỈ đánh giá lượt S (KHÔNG bắt lỗi T). turn_index khớp ĐÚNG số đứng trước '.S:' (KHÔNG dùng số thứ tự nhóm); error_text trích nguyên văn từ S (không lỗi -> []). "
         "QUY TẮC VĂN NÓI BẮT BUỘC: Đây là bản chép lời NÓI (ASR transcript). TUYỆT ĐỐI KHÔNG bắt lỗi và KHÔNG nhận xét về viết hoa/viết thường, "
         "dấu câu (dấu chấm, dấu phẩy, dấu chấm hỏi, dấu ba chấm), khoảng trắng, dấu gạch nối đánh vần (S-O-P-H-I-A), hay cách viết số (8 vs eight). "
         "KHÔNG quy từ đệm (uh, um, er, erm, hmm), lặp từ/lặp chữ hoặc tự sửa lời (ví dụ 'I like like', 'D-D-U-C', 'K-H-A-A-O-A') thành lỗi ngữ pháp trong grammar_errors — đây là lỗi độ trôi chảy (FC). "
@@ -262,15 +266,40 @@ def _build_dialogue_feedback_prompt(dialogue_turns: List[Dict[str, Any]], scores
         "\"communication_tips\":[\"<gợi ý luyện nói VI 1>\",\"<gợi ý luyện nói VI 2>\"],"
         "\"better_dialogue_expressions\":[\"<câu mẫu EN 1>\",\"<câu mẫu EN 2>\"]}"
     )
-    lines = []
-    for idx, turn in enumerate(dialogue_turns, start=1):
+
+    def _fmt(turn: Dict[str, Any], idx: int) -> str:
         tag = "T" if turn.get("role") == "teacher" else "S"
-        lines.append(f"{idx}.{tag}: {turn.get('transcript', '').strip()}")
+        return f"{idx}.{tag}: {turn.get('transcript', '').strip()}"
+
+    if qa_groups:
+        covered = set()
+        blocks = []
+        for grp in qa_groups:
+            valid_ids = [int(i) for i in (grp.get("turn_ids") or []) if 1 <= int(i) <= len(dialogue_turns)]
+            if not valid_ids:
+                continue
+            covered.update(valid_ids)
+            tags = []
+            if grp.get("has_nudge"):
+                tags.append("GV nhắc")
+            if grp.get("has_hesitation"):
+                tags.append("Ngập ngừng")
+            if grp.get("scored") is False:
+                tags.append("Không chấm")
+            header = f"[Trao đổi" + (f" | {', '.join(tags)}" if tags else "") + "]"
+            blocks.append("\n".join([header] + [_fmt(dialogue_turns[i - 1], i) for i in valid_ids]))
+        leftovers = [_fmt(turn, idx) for idx, turn in enumerate(dialogue_turns, start=1) if idx not in covered]
+        if leftovers:
+            blocks.append("\n".join(["[Khác]"] + leftovers))
+        body = "\n\n".join(blocks)
+    else:
+        body = "\n".join(_fmt(turn, idx) for idx, turn in enumerate(dialogue_turns, start=1))
+
     score_line = (
         f"Scores(1-9): PR={scores['p']:.1f}, FC={scores['fc']:.1f}, "
         f"LR={scores['lr']:.1f}, GRA={scores['gra']:.1f}, OV={scores['overall']:.1f}"
     )
-    return sys_prompt, "\n".join(lines) + "\n" + score_line
+    return sys_prompt, body + "\n" + score_line
 
 
 _SPOKEN_NUM_WORDS = {
@@ -296,10 +325,11 @@ def _run_feedback_check(
     api_key: str,
     dialogue_turns: List[Dict[str, Any]],
     scores: Dict[str, float],
+    qa_groups: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     from infer.asr_error_correction import post_llm_chat_completion
 
-    sys_prompt, user_prompt = _build_dialogue_feedback_prompt(dialogue_turns, scores)
+    sys_prompt, user_prompt = _build_dialogue_feedback_prompt(dialogue_turns, scores, qa_groups=qa_groups)
     content, status, err = post_llm_chat_completion(
         endpoint,
         api_key,
@@ -576,6 +606,11 @@ def _run_full_pipeline_for_students(
                 if isinstance(dialogue_raw, dict)
                 else (dialogue_raw if isinstance(dialogue_raw, list) else [])
             )
+            qa_groups_list = (
+                dialogue_raw.get("qa_groups", [])
+                if isinstance(dialogue_raw, dict)
+                else []
+            )
             dialogue_simple = [
                 {"role": d.get("role", "student"), "transcript": d.get("transcript", "")}
                 for d in dialogue_turns_list
@@ -584,10 +619,27 @@ def _run_full_pipeline_for_students(
             cache_payload["students"][sid] = {
                 "student_turns": cache_turns,
                 "dialogue": dialogue_simple,
+                "qa_groups": qa_groups_list,
                 "student_scores": student_block.get("scores") or {},
             }
 
-            aligned = _align_predicted_turns(scored_turns, student["turns"])
+            if qa_groups_list:
+                align_units = [
+                    {
+                        "index": g.get("group_id"),
+                        "transcript": g.get("combined_student_text", ""),
+                        "scores": g.get("scores") or {},
+                        "has_nudge": bool(g.get("has_nudge", False)),
+                        "has_hesitation": bool(g.get("has_hesitation", False)),
+                        "student_turn_ids": g.get("student_turn_ids") or [],
+                    }
+                    for g in qa_groups_list
+                    if g.get("scored") and g.get("scores") and (g.get("combined_student_text") or "").strip()
+                ]
+            else:
+                align_units = scored_turns
+
+            aligned = _align_predicted_turns(align_units, student["turns"])
             turn_results = []
             for gt, pred, sim in aligned:
                 if pred is None:
@@ -621,13 +673,15 @@ def _run_full_pipeline_for_students(
 
             feedback_check = None
             if eval_feedback and dialogue_simple:
-                feedback_check = _run_feedback_check(endpoint, model, api_key, dialogue_simple, summary_pred)
+                feedback_check = _run_feedback_check(
+                    endpoint, model, api_key, dialogue_simple, summary_pred, qa_groups=qa_groups_list or None
+                )
 
             results.append({
                 "id": sid,
                 "name": student["name"],
                 "elapsed_sec": round(elapsed, 2),
-                "llm_returned_turns": len(scored_turns),
+                "llm_returned_turns": len(align_units),
                 "expected_turns": len(student["turns"]),
                 "gt_summary": student["summary"],
                 "pred_summary": summary_pred,
