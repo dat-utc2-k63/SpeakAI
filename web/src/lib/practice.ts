@@ -546,7 +546,7 @@ export async function fetchSessionDetail(sessionId: string): Promise<PracticeSes
     .select(
       `
       id, question_id, audio_url, transcript, score_total, score_accuracy, score_fluency, score_prosodic, score_grammar, score_context, score_lexical, result_json, created_at,
-      question:questions(id, order_num, part_title, question_text, prep_time, response_time)
+      question:questions(id, order_num, part_title, question_text, task_type, prep_time, response_time)
     `,
     )
     .eq('session_id', sessionId)

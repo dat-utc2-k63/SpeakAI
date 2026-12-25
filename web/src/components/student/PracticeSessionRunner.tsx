@@ -12,7 +12,6 @@ import {
   ChevronRight,
   Clock,
   Flag,
-  Lightbulb,
   Loader2,
   Mic,
   Play,
@@ -23,7 +22,10 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
-import { WordPronunciationHighlight } from '../AiFeedbackBlocks';
+import {
+  PracticeAnswerFeedbackBlock,
+  PracticeSessionPronunciationSummary,
+} from '../AiFeedbackBlocks';
 import { evaluateAnswerWithLlm } from '@/lib/aiEval';
 import {
   assessSingleAnswer,
@@ -906,6 +908,13 @@ export function PracticeSessionRunner({
           </div>
         </div>
 
+        <PracticeSessionPronunciationSummary
+          items={entries.map((entry, i) => ({
+            label: `Câu ${entry.question.order_num || i + 1}`,
+            resultJson: entry.result_json,
+          }))}
+        />
+
         <div className="section-card space-y-4">
           <h3 className="text-base font-bold text-slate-900">
             Chi tiết từng câu ({entries.length})
@@ -917,7 +926,6 @@ export function PracticeSessionRunner({
               const fcScore = entry.score_context ?? gem?.score_fluency_coherence ?? null;
               const lrScore = entry.score_lexical ?? gem?.score_lexical ?? null;
               const graScore = entry.score_grammar ?? gem?.score_grammar ?? null;
-              const gErrs = gem?.grammar_errors || [];
               return (
                 <div
                   key={entry.question.id}
@@ -963,46 +971,15 @@ export function PracticeSessionRunner({
                     </div>
                   </div>
 
-                  {(entry.transcript || entry.result_json?.dialogue?.turns?.length) && (
-                    <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-3">
-                      <WordPronunciationHighlight
-                        resultJson={entry.result_json}
-                        fallbackTranscript={entry.transcript || ''}
-                      />
-                    </div>
-                  )}
-
-                  {gem?.feedback_summary && (
-                    <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900">
-                      {gem.feedback_summary}
-                    </div>
-                  )}
-
-                  {gErrs.length > 0 && (
-                    <div className="rounded-xl border border-rose-200 bg-rose-50/75 p-3 space-y-1.5 text-xs">
-                      <div className="flex items-center gap-1.5 font-bold text-rose-700">
-                        <AlertCircle className="h-3.5 w-3.5" />
-                        Lỗi ngữ pháp cần sửa ({gErrs.length}):
-                      </div>
-                      {gErrs.map((err, eIdx) => (
-                        <div key={eIdx} className="pl-2.5 border-l-2 border-rose-400 space-y-0.5">
-                          <div>
-                            <span className="text-rose-600 line-through">{err.error_text}</span>{' '}
-                            <span className="text-slate-400">→</span>{' '}
-                            <span className="font-bold text-emerald-700">{err.fix}</span>
-                          </div>
-                          {err.explanation && <div className="text-slate-600">{err.explanation}</div>}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {gem?.better_expression && (
-                    <div className="rounded-xl border border-sky-200 bg-sky-50/75 p-2.5 text-xs text-slate-700">
-                      <strong className="text-sky-800">Câu mẫu gợi ý:</strong>{' '}
-                      <span className="italic">&ldquo;{gem.better_expression}&rdquo;</span>
-                    </div>
-                  )}
+                  <PracticeAnswerFeedbackBlock
+                    resultJson={entry.result_json}
+                    fallbackTranscript={entry.transcript || ''}
+                    taskType={entry.question.task_type}
+                    scoreGrammar={graScore}
+                    scoreContext={fcScore}
+                    scoreLexical={lrScore}
+                    showTranscriptLabel
+                  />
 
                   {entry.audio_url && <audio controls src={entry.audio_url} className="h-9 w-full" />}
                 </div>
@@ -1277,9 +1254,6 @@ export function PracticeSessionRunner({
   const canFinishPractice = isMandatoryAssignment
     ? answeredCount >= questions.length
     : answeredCount >= 1;
-  const aiFeedback = currentSavedAnswer?.result_json?.llm_eval;
-  const otfTips = currentSavedAnswer?.result_json?.overall_transformer_feedback?.tips || [];
-  const grammarErrors = aiFeedback?.grammar_errors || [];
 
   const studioStatusText = submittingAnswer
     ? 'AI đang phân tích phát âm và ngữ pháp...'
@@ -1582,58 +1556,15 @@ export function PracticeSessionRunner({
             )}
           </div>
 
-          {(currentSavedAnswer.transcript || currentSavedAnswer.result_json?.dialogue?.turns?.length) && (
-            <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5">
-              <WordPronunciationHighlight
-                resultJson={currentSavedAnswer.result_json}
-                fallbackTranscript={currentSavedAnswer.transcript || ''}
-              />
-            </div>
-          )}
-
-          {aiFeedback?.feedback_summary && (
-            <div className="rounded-2xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs leading-relaxed text-amber-900">
-              <strong>Nhận xét AI:</strong> {aiFeedback.feedback_summary}
-            </div>
-          )}
-
-          {grammarErrors.length > 0 && (
-            <div className="rounded-2xl border border-rose-200 bg-rose-50/75 p-3.5 space-y-2 text-xs">
-              <div className="flex items-center gap-1.5 font-bold text-rose-700">
-                <AlertCircle className="h-3.5 w-3.5" />
-                Lỗi ngữ pháp cần sửa ({grammarErrors.length}):
-              </div>
-              {grammarErrors.map((err, idx) => (
-                <div key={idx} className="pl-2.5 border-l-2 border-rose-400 space-y-0.5">
-                  <div>
-                    <span className="text-rose-600 line-through">{err.error_text}</span>{' '}
-                    <span className="text-slate-400">→</span>{' '}
-                    <span className="font-bold text-emerald-700">{err.fix}</span>
-                  </div>
-                  {err.explanation && <div className="text-slate-600">{err.explanation}</div>}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {aiFeedback?.better_expression && (
-            <div className="rounded-2xl border border-sky-200 bg-sky-50/75 p-3.5 text-xs text-slate-700">
-              <div className="mb-1 flex items-center gap-1.5 font-bold text-sky-800">
-                <Lightbulb className="h-3.5 w-3.5" />
-                Câu mẫu gợi ý:
-              </div>
-              <span className="italic">&ldquo;{aiFeedback.better_expression}&rdquo;</span>
-            </div>
-          )}
-
-          {otfTips.length > 0 && (
-            <div className="clean-feedback-box text-xs text-slate-700 space-y-1">
-              <div className="font-bold text-amber-800">Gợi ý cải thiện phát âm:</div>
-              {otfTips.map((tip, idx) => (
-                <div key={idx}>• {tip}</div>
-              ))}
-            </div>
-          )}
+          <PracticeAnswerFeedbackBlock
+            resultJson={currentSavedAnswer.result_json}
+            fallbackTranscript={currentSavedAnswer.transcript || ''}
+            taskType={currentQuestion?.task_type}
+            scoreGrammar={currentSavedAnswer.score_grammar}
+            scoreContext={currentSavedAnswer.score_context}
+            scoreLexical={currentSavedAnswer.score_lexical}
+            showTranscriptLabel
+          />
 
           {currentSavedAnswer.audio_url && (
             <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2">

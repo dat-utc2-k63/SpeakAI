@@ -468,47 +468,61 @@ class PronunciationScorer:
         ref_errors = errors_pronunciation or {}
 
         if ref_scores:
-            weak_words_p = [w for w in ref_errors.get("words", []) if w.get("score", 10.0) < 7.0]
-            weak_phones_p = [p for p in ref_errors.get("phonemes", []) if p.get("score", 10.0) < 7.0]
+            weak_words_p = [
+                w for w in ref_errors.get("words", [])
+                if w.get("score") is not None and float(w["score"]) < 7.0
+            ]
+            weak_phones_p = [
+                p for p in ref_errors.get("phonemes", [])
+                if (
+                    (p.get("score") is not None and float(p["score"]) < 7.0)
+                    or bool(p.get("is_suspicious"))
+                    or float(p.get("error_probability") or 0.0) >= 0.5
+                )
+            ]
             feedback["pronunciation_model"] = {
                 "scores": ref_scores,
                 "weak_words": [
                     {
-                        "word": w["word"], 
-                        "word_ipa": w.get("word_ipa", ""), 
-                        "score": w["score"], 
-                        "severity": w["severity"]
+                        "word": w.get("word", ""),
+                        "word_ipa": w.get("word_ipa", ""),
+                        "score": w.get("score"),
+                        "severity": w.get("severity", "warning"),
                     } for w in weak_words_p
                 ],
                 "weak_phonemes": [
                     {
-                        "phoneme": p["phoneme"], 
-                        "ipa": p.get("ipa") or format_phone_ipa(p["phoneme"]),
+                        "phoneme": p.get("phoneme", ""),
+                        "ipa": p.get("ipa") or p.get("target_ipa") or format_phone_ipa(p.get("phoneme", "")),
+                        "target_ipa": p.get("target_ipa", ""),
+                        "actual_ipa": p.get("actual_ipa", ""),
                         "word": p.get("word", ""),
                         "word_ipa": p.get("word_ipa", ""),
-                        "score": p["score"], 
-                        "severity": p["severity"], 
-                        "tip": p.get("tip", "")
+                        "score": p.get("score"),
+                        "error_probability": p.get("error_probability"),
+                        "severity": p.get("severity", "warning"),
+                        "rule_name_vi": p.get("rule_name_vi", ""),
+                        "tip": p.get("articulatory_tip") or p.get("tip", ""),
                     } for p in weak_phones_p
                 ],
             }
 
-        total = ref_scores.get("total", ref_scores.get("final", 0.0))
-        acc = ref_scores.get("accuracy", 0.0)
-        flu = ref_scores.get("fluency", 0.0)
-        pro = ref_scores.get("prosodic", 0.0)
+        total = float(ref_scores.get("overall", ref_scores.get("total", ref_scores.get("p", ref_scores.get("final", 0.0)))) or 0.0)
+        acc = float(ref_scores.get("p", ref_scores.get("score_pronunciation", ref_scores.get("accuracy", total))) or 0.0)
+        flu = float(ref_scores.get("fc", ref_scores.get("fluency", total)) or 0.0)
+        pro = float(ref_scores.get("prosodic", acc) or 0.0)
 
-        # Determine level
-        if total >= 8.5:
+        # Determine level (IELTS Band 1.0 - 9.0)
+        if total >= 7.5:
             level = "excellent"
             level_vi = "Xuất sắc"
-        elif total >= 7.0:
+        elif total >= 6.5:
             level = "good"
             level_vi = "Tốt"
         elif total >= 5.0:
             level = "average"
             level_vi = "Trung bình"
-        elif total >= 3.0:
+        elif total >= 3.5:
             level = "weak"
             level_vi = "Yếu"
         else:
@@ -520,54 +534,77 @@ class PronunciationScorer:
 
         # Build summary
         summary_parts = []
-        summary_parts.append(f"📊 Mức đánh giá: **{level_vi}** ({total:.1f}/10)")
+        summary_parts.append(f"📊 Mức đánh giá: **{level_vi}** ({total:.1f}/9.0)")
 
-        if acc >= 7.0:
-            summary_parts.append(f"✅ Phát âm chính xác tốt ({acc:.1f}/10)")
+        if acc >= 6.5:
+            summary_parts.append(f"✅ Phát âm chính xác tốt ({acc:.1f}/9.0)")
         elif acc >= 5.0:
-            summary_parts.append(f"⚠️ Phát âm chính xác ở mức trung bình ({acc:.1f}/10)")
+            summary_parts.append(f"⚠️ Phát âm chính xác ở mức trung bình ({acc:.1f}/9.0)")
         else:
-            summary_parts.append(f"❌ Phát âm chưa chính xác ({acc:.1f}/10), cần luyện tập thêm")
+            summary_parts.append(f"❌ Phát âm chưa chính xác ({acc:.1f}/9.0), cần luyện tập thêm")
 
-        if flu >= 7.0:
-            summary_parts.append(f"✅ Nói trôi chảy ({flu:.1f}/10)")
+        if flu >= 6.5:
+            summary_parts.append(f"✅ Nói trôi chảy ({flu:.1f}/9.0)")
         elif flu >= 5.0:
-            summary_parts.append(f"⚠️ Còn ngắc ngứ, chưa thật trôi chảy ({flu:.1f}/10)")
+            summary_parts.append(f"⚠️ Còn ngắc ngứ, chưa thật trôi chảy ({flu:.1f}/9.0)")
         else:
-            summary_parts.append(f"❌ Nói chưa trôi chảy ({flu:.1f}/10), thử nói chậm hơn và rõ ràng hơn")
+            summary_parts.append(f"❌ Nói chưa trôi chảy ({flu:.1f}/9.0), thử nói chậm hơn và rõ ràng hơn")
 
-        if pro >= 7.0:
-            summary_parts.append(f"✅ Ngữ điệu tự nhiên ({pro:.1f}/10)")
+        if pro >= 6.5:
+            summary_parts.append(f"✅ Ngữ điệu tự nhiên ({pro:.1f}/9.0)")
         elif pro >= 5.0:
-            summary_parts.append(f"⚠️ Ngữ điệu cần cải thiện ({pro:.1f}/10)")
+            summary_parts.append(f"⚠️ Ngữ điệu cần cải thiện ({pro:.1f}/9.0)")
         else:
-            summary_parts.append(f"❌ Ngữ điệu đơn điệu ({pro:.1f}/10), thử nhấn mạnh từ quan trọng")
+            summary_parts.append(f"❌ Ngữ điệu đơn điệu ({pro:.1f}/9.0), thử nhấn mạnh từ quan trọng")
 
         feedback["summary"] = "\n".join(summary_parts)
 
-        # Build tips from SpeechOcean error analysis using IPA
+        # Build tips from both L2-MDD and SpeechOcean error analysis using IPA
         tips: List[str] = []
         model_data = feedback.get("pronunciation_model", {})
         weak_phones = model_data.get("weak_phonemes", [])
-        sorted_phones = sorted(weak_phones, key=lambda x: x["score"])
-        for p in sorted_phones[:5]:  # Top 5 worst phonemes
-            tip = p.get("tip", "")
-            ph_ipa = p.get("ipa") or format_phone_ipa(p.get("phoneme", ""))
-            w_text = p.get("word", "")
+
+        def _phone_sort_key(item: Dict[str, Any]):
+            err_prob = item.get("error_probability")
+            sc = item.get("score")
+            prob_rank = -float(err_prob) if err_prob is not None else 0.0
+            score_rank = float(sc) if sc is not None else 10.0
+            return (0 if err_prob is not None else 1, prob_rank, score_rank)
+
+        seen_tips = set()
+        for p in sorted(weak_phones, key=_phone_sort_key):
+            tip = (p.get("tip") or "").strip()
+            target_ipa = p.get("target_ipa") or p.get("ipa") or format_phone_ipa(p.get("phoneme", ""))
+            actual_ipa = p.get("actual_ipa") or ""
+            contrast = f"{target_ipa} → {actual_ipa}" if (actual_ipa and actual_ipa != target_ipa) else target_ipa
+            w_text = (p.get("word") or "").strip()
+            dedup_key = (contrast, w_text.lower())
+            if dedup_key in seen_tips:
+                continue
+            seen_tips.add(dedup_key)
+
             w_ipa = p.get("word_ipa", "")
-            in_word = f" trong từ \"{w_text}\" ({w_ipa})" if (w_text and w_ipa) else (f" trong từ \"{w_text}\"" if w_text else "")
-            
+            in_word = f' trong từ "{w_text}" ({w_ipa})' if (w_text and w_ipa) else (f' trong từ "{w_text}"' if w_text else "")
+            rule_name = (p.get("rule_name_vi") or "").split("(")[0].strip()
+            rule_suffix = f" [{rule_name}]" if rule_name else ""
+            sc = p.get("score")
+            score_suffix = f" (điểm: {float(sc):.1f})" if sc is not None else ""
+
             if tip:
-                tips.append(f"🔤 Âm {ph_ipa}{in_word}: {tip} (điểm: {p['score']:.1f})")
+                tips.append(f"Âm {contrast}{in_word}{rule_suffix}: {tip}{score_suffix}")
             else:
-                tips.append(f"🔤 Luyện phát âm {ph_ipa}{in_word} (điểm: {p['score']:.1f})")
+                tips.append(f"Luyện phát âm {contrast}{in_word}{rule_suffix}{score_suffix}")
+            if len(tips) >= 6:
+                break
 
         weak_words = model_data.get("weak_words", [])
-        sorted_words = sorted(weak_words, key=lambda x: x["score"])
+        sorted_words = sorted(weak_words, key=lambda x: float(x["score"]) if x.get("score") is not None else 10.0)
         for w in sorted_words[:5]:  # Top 5 worst words
             w_ipa = w.get("word_ipa", "")
             ipa_str = f" ({w_ipa})" if w_ipa else ""
-            tips.append(f"📝 Từ \"{w['word']}\"{ipa_str}: cần luyện phát âm rõ hơn (điểm: {w['score']:.1f})")
+            sc = w.get("score")
+            score_str = f" (điểm: {float(sc):.1f})" if sc is not None else ""
+            tips.append(f'Từ "{w.get("word", "")}"{ipa_str}: cần luyện phát âm rõ hơn{score_str}')
 
         feedback["tips"] = tips
 
