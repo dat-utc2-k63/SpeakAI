@@ -696,6 +696,114 @@ class ReviewDatasetTests(unittest.TestCase):
         self.assertEqual(len(cleaned["dialogue"]["qa_groups"]), 1)
         self.assertEqual(cleaned["dialogue"]["qa_groups"][0]["scores"]["fc"], 3.5)
 
+    def test_whisper_model_resolution_and_classroom_zero_signal_guard(self):
+        import numpy as np
+        import infer.transcribe as transcribe_mod
+        from classroom_lang.analyzer import ClassroomLanguageAnalyzer
+
+        # prefer_finetuned=False must never hijack stock alias to English-only fine-tuned dir
+        stock_resolved = transcribe_mod._resolve_whisper_model_name("large-v3-turbo", prefer_finetuned=False)
+        self.assertNotEqual(stock_resolved, str(transcribe_mod.LOCAL_FINETUNED_WHISPER_DIR))
+        self.assertIn(stock_resolved, (str(transcribe_mod.LOCAL_CT2_WHISPER_DIR), transcribe_mod.WHISPER_DEFAULT_MODEL))
+
+        # prefer_finetuned=True preserves fine-tuned dir when available on disk
+        if transcribe_mod._local_whisper_ready(transcribe_mod.LOCAL_FINETUNED_WHISPER_DIR):
+            ft_resolved = transcribe_mod._resolve_whisper_model_name("large-v3-turbo", prefer_finetuned=True)
+            self.assertEqual(ft_resolved, str(transcribe_mod.LOCAL_FINETUNED_WHISPER_DIR))
+
+        # Zero-signal LID output (raw_en=0, raw_vi=0) must classify as 'unknown', NOT 'vi'
+        class _ZeroLidTranscriber:
+            device = "cpu"
+            def detect_language_batch(self, chunks, **_kw):
+                return [{"raw_en": 0.0, "raw_vi": 0.0, "p_en": 0.0, "p_vi": 0.0, "p_nospeech": 0.0} for _ in chunks]
+
+        analyzer = ClassroomLanguageAnalyzer(transcriber=_ZeroLidTranscriber(), device="cpu")
+        analyzer.config.enable_denoise = False
+        sr = 16000
+        t = np.linspace(0, 2.0, 2 * sr, endpoint=False, dtype=np.float32)
+        wav = (0.3 * np.sin(2.0 * np.pi * 600.0 * t)).astype(np.float32)
+        with patch("classroom_lang.analyzer._load_mono_16k", return_value=wav), \
+             patch("classroom_lang.analyzer._detect_speech_windows", return_value=[(0, len(wav))]):
+            out = analyzer.analyze("dummy.wav")
+        self.assertEqual(out["overall"]["vi_percent"], 0.0)
+        self.assertEqual(out["overall"]["en_percent"], 0.0)
+        self.assertEqual(out["overall"]["unknown_percent"], 100.0)
+
+    def test_speech_gate_rejects_silence_white_noise_and_agc_hum(self):
+        import numpy as np
+        from infer.pipeline import _verify_human_speech_activity
+
+        sr = 16000
+        dur = 2.0
+        n = int(sr * dur)
+        rng = np.random.default_rng(42)
+
+        # 1. Pure silence
+        ok_sil, _, _ = _verify_human_speech_activity(np.zeros(n, dtype=np.float32), sr)
+        self.assertFalse(ok_sil)
+
+        # 2. High-amplitude AGC-boosted white noise (peak ~0.4, flat spectrum)
+        white = rng.normal(0.0, 0.12, n).astype(np.float32)
+        ok_white, _, _ = _verify_human_speech_activity(white, sr)
+        self.assertFalse(ok_white)
+
+        # 3. Stationary low-frequency hum (60Hz + 120Hz, peak ~0.3)
+        t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+        hum = (0.20 * np.sin(2 * np.pi * 60 * t) + 0.10 * np.sin(2 * np.pi * 120 * t)).astype(np.float32)
+        ok_hum, _, _ = _verify_human_speech_activity(hum, sr)
+        self.assertFalse(ok_hum)
+
+        # 4. Speech-like modulated voice-band harmonic signal should PASS
+        voice = (
+            (0.25 * np.sin(2 * np.pi * 500 * t) + 0.15 * np.sin(2 * np.pi * 1100 * t))
+            * (0.5 + 0.5 * np.sin(2 * np.pi * 4 * t))
+        ).astype(np.float32)
+        ok_voice, sp_sec, _ = _verify_human_speech_activity(voice, sr)
+        self.assertTrue(ok_voice)
+        self.assertGreater(sp_sec, 0.25)
+
+    def test_read_aloud_coverage_and_continuous_scaling(self):
+        from infer.pipeline import _compute_read_aloud_coverage, _apply_read_aloud_completeness
+
+        ref = "The quick brown fox jumps over the lazy dog near the river."
+        self.assertEqual(_compute_read_aloud_coverage("", ref), 0.0)
+        self.assertLess(_compute_read_aloud_coverage("hello goodbye thank you", ref), 0.08)
+        partial_cov = _compute_read_aloud_coverage("The quick brown fox", ref)
+        self.assertGreater(partial_cov, 0.20)
+        self.assertLess(partial_cov, 0.50)
+        full_cov = _compute_read_aloud_coverage(ref, ref)
+        self.assertEqual(full_cov, 1.0)
+
+        self.assertEqual(_apply_read_aloud_completeness(6.0, 0.0), 1.0)
+        scaled_partial = _apply_read_aloud_completeness(6.0, partial_cov)
+        self.assertGreater(scaled_partial, 1.0)
+        self.assertLess(scaled_partial, 3.8)
+        self.assertEqual(_apply_read_aloud_completeness(6.0, 0.95), 6.0)
+
+    def test_calibrate_scores_completeness_attenuation(self):
+        from infer.pipeline import SpeakingPipeline
+
+        normal = SpeakingPipeline.calibrate_scores_with_phonemes(
+            {"total": 6.5, "accuracy": 6.5, "prosodic": 6.5, "completeness": 8.5},
+            [],
+            config={},
+        )
+        low_comp = SpeakingPipeline.calibrate_scores_with_phonemes(
+            {"total": 6.5, "accuracy": 6.5, "prosodic": 6.5, "completeness": 0.5},
+            [],
+            config={},
+        )
+        self.assertGreater(normal["p"], 3.5)
+        self.assertLess(low_comp["p"], 2.0)
+        self.assertGreaterEqual(low_comp["p"], 1.0)
+        # Missing completeness field leaves legacy behavior identical
+        no_comp = SpeakingPipeline.calibrate_scores_with_phonemes(
+            {"total": 6.5, "accuracy": 6.5, "prosodic": 6.5},
+            [],
+            config={},
+        )
+        self.assertEqual(normal["p"], no_comp["p"])
+
 
 if __name__ == "__main__":
     unittest.main()

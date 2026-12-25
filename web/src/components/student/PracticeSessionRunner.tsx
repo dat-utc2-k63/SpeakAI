@@ -303,6 +303,30 @@ export function PracticeSessionRunner({
 
       const sData = gpuRes.student || {};
       const transcript = (sData.transcript || '').trim();
+      if (!transcript || sData.no_valid_speech) {
+        return {
+          question: q,
+          transcript: '',
+          score_total: 1.0,
+          score_accuracy: 1.0,
+          score_fluency: 1.0,
+          score_prosodic: 1.0,
+          score_grammar: q.task_type === 'read_aloud' ? null : 1.0,
+          score_context: q.task_type === 'read_aloud' ? null : 1.0,
+          score_lexical: q.task_type === 'read_aloud' ? null : 1.0,
+          audio_url: audioUrl,
+          result_json: {
+            ...gpuRes,
+            llm_eval: {
+              score_total: 1.0,
+              grammar_errors: [],
+              feedback_summary:
+                sData.message || 'Không phát hiện giọng nói hợp lệ trong bản ghi âm.',
+              better_expression: '',
+            },
+          },
+        };
+      }
       const rawScores = sData.scores || { total: 0, accuracy: 0, fluency: 0, prosodic: 0 };
       const studentTurns = (gpuRes.dialogue?.turns || []).filter((t) => t.role !== 'teacher');
       const pauseCount = studentTurns.reduce((sum, t) => sum + Number(t.pause_count || 0), 0);
@@ -378,7 +402,7 @@ export function PracticeSessionRunner({
         audio: {
           noiseSuppression: true,
           echoCancellation: true,
-          autoGainControl: true,
+          autoGainControl: false,
         },
       });
       streamRef.current = stream;
@@ -675,7 +699,7 @@ export function PracticeSessionRunner({
           audio: {
             noiseSuppression: true,
             echoCancellation: true,
-            autoGainControl: true,
+            autoGainControl: false,
           },
         });
         streamRef.current = stream;

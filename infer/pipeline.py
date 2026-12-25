@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 import gc
 import json
 import os
@@ -312,6 +314,92 @@ def check_scoring_eligibility(
         return False, "too_short"
 
     return True, "eligible"
+
+
+def _verify_human_speech_activity(
+    mono_16k: Any,
+    sample_rate: int = 16000,
+) -> Tuple[bool, float, str]:
+    """
+    Gain-invariant Layer-1 acoustic speech verification (reusing classroom_lang RmsVad +
+    300-3400Hz voice-band ratio + spectral flatness + adaptive noise floor).
+    Rejects pure silence, stationary hum, and AGC-boosted white/pink noise without
+    penalizing genuinely quiet human speech.
+    """
+    import numpy as np
+
+    arr = np.asarray(mono_16k, dtype=np.float32).reshape(-1)
+    if arr.size < int(0.25 * sample_rate):
+        return False, 0.0, "Thời lượng ghi âm quá ngắn hoặc không có tín hiệu âm thanh."
+
+    peak_amp = float(np.max(np.abs(arr)))
+    rms_amp = float(np.sqrt(np.mean(arr ** 2) + 1e-12))
+    if peak_amp < 0.008 or rms_amp < 0.0015:
+        return False, 0.0, "Âm lượng quá nhỏ hoặc micro đang bị tắt tiếng."
+
+    try:
+        from classroom_lang.analyzer import _detect_speech_windows
+
+        windows = _detect_speech_windows(
+            arr,
+            sample_rate=sample_rate,
+            silence_rms_threshold=0.0045,
+            speech_band_min_ratio=0.25,
+            max_spectral_flatness=0.42,
+        )
+        speech_sec = sum((e - s) / float(sample_rate) for s, e in windows)
+        if speech_sec < 0.25:
+            return (
+                False,
+                round(speech_sec, 2),
+                "Không phát hiện giọng nói hợp lệ (chỉ có khoảng lặng hoặc tạp âm nền).",
+            )
+        return True, round(speech_sec, 2), "ok"
+    except Exception:
+        # Conservative fallback if spectral helper is unavailable
+        if peak_amp < 0.015 or rms_amp < 0.003:
+            return False, 0.0, "Không phát hiện giọng nói hợp lệ trong bản ghi âm."
+        return True, round(arr.size / float(sample_rate), 2), "ok"
+
+
+def _compute_read_aloud_coverage(spoken_text: str, reference_text: str) -> float:
+    """Continuous lexical recall + sequence coverage ∈ [0.0, 1.0] for read_aloud verification."""
+    from data.cmudict import expand_numbers_in_text
+
+    def _toks(s: str) -> List[str]:
+        exp = expand_numbers_in_text((s or "").lower())
+        return re.findall(r"[a-z0-9']+", exp)
+
+    ref_words = _toks(reference_text)
+    if not ref_words:
+        return 1.0
+    spoken_words = _toks(spoken_text)
+    if not spoken_words:
+        return 0.0
+
+    ref_counts = Counter(ref_words)
+    sp_counts = Counter(spoken_words)
+    matched = sum((ref_counts & sp_counts).values())
+    multiset_recall = matched / float(len(ref_words))
+    seq_ratio = SequenceMatcher(None, spoken_words, ref_words).ratio()
+    return round(min(1.0, 0.70 * multiset_recall + 0.30 * seq_ratio), 3)
+
+
+def _apply_read_aloud_completeness(
+    pr_band: float,
+    coverage: float,
+    *,
+    full_threshold: float = 0.85,
+    floor: float = 1.0,
+) -> float:
+    """Smoothly scale read_aloud PR band toward `floor` (1.0) when passage coverage is incomplete."""
+    cov = max(0.0, min(1.0, float(coverage)))
+    if cov <= 0.0:
+        return round(floor, 1)
+    if cov >= full_threshold:
+        return round(max(floor, min(9.0, float(pr_band))), 1)
+    factor = (cov / full_threshold) ** 1.15
+    return round(max(floor, min(9.0, floor + (float(pr_band) - floor) * factor)), 1)
 
 
 def _is_meaningful_transcript_edit(before: str, after: str) -> bool:
@@ -791,6 +879,15 @@ class SpeakingPipeline:
             cand_p = knee_band + slope_hi * (eff_acoustic - knee_eff)
         else:
             cand_p = anchor_band + slope_lo * (eff_acoustic - anchor_eff)
+
+        # Continuous SpeechOcean762 completeness attenuation for severely incomplete/silent inputs
+        # (leaves normal real speech with completeness >= 3.5 / 10 completely unchanged)
+        raw_comp = pron_scores.get("completeness")
+        if raw_comp is not None:
+            comp_val = max(0.0, float(raw_comp))
+            if comp_val < 3.5:
+                comp_factor = max(0.0, min(1.0, comp_val / 3.5))
+                cand_p = 1.0 + (cand_p - 1.0) * comp_factor
 
         from infer.hybrid_nlp_scorer import round_ielts_score
         clamped_p = max(1.0, min(9.0, cand_p))
@@ -2067,27 +2164,35 @@ class SpeakingPipeline:
         fb = self.enable_feedback if feedback is None else feedback
         audio = Path(audio)
 
-        # Voice Activity Detection (VAD) check toàn bộ file audio trước khi tách câu và đưa vào Whisper
-        from data.audio_preprocess import load_audio_file
+        # Layer 1: Gain-invariant acoustic speech verification (spectral voice-band + flatness + adaptive RMS)
+        from data.audio_preprocess import PreprocessConfig as _GatePreprocessConfig, load_waveform
         audio_duration_sec = 0.0
         try:
-            wav_check, sr_check = load_audio_file(audio)
-            if wav_check.numel() > 0:
-                mono_check = wav_check.mean(0) if wav_check.dim() > 1 else wav_check
-                if sr_check and sr_check > 0:
-                    audio_duration_sec = round(float(mono_check.shape[-1]) / float(sr_check), 3)
-                peak_amp = float(mono_check.abs().max())
-                rms_amp = float(torch.sqrt(torch.mean(mono_check ** 2)))
-                if peak_amp < 0.015 or rms_amp < 0.003:
-                    print(f"[{role}] VAD: Không phát hiện tiếng người trong audio (peak={peak_amp:.4f}, rms={rms_amp:.4f}). Bỏ qua Whisper.", flush=True)
+            gate_cfg = _GatePreprocessConfig(
+                sample_rate=16000,
+                highpass_hz=80.0,
+                denoise=False,
+                peak_normalize=False,
+            )
+            mono_check = load_waveform(audio, gate_cfg, apply_preprocess=True)
+            if mono_check.numel() > 0:
+                mono_np = mono_check.detach().cpu().float().numpy()
+                audio_duration_sec = round(float(mono_np.shape[-1]) / 16000.0, 3)
+                has_speech, speech_sec, speech_msg = _verify_human_speech_activity(mono_np, 16000)
+                if not has_speech:
+                    print(
+                        f"[{role}] Speech Gate: {speech_msg} (dur={audio_duration_sec:.2f}s, speech={speech_sec:.2f}s). Bỏ qua Whisper/SpeechOcean.",
+                        flush=True,
+                    )
                     student_data = {
                         "role": role,
                         "scored": True,
                         "sentences": [],
                         "sentence_count": 0,
                         "transcript": "",
+                        "no_valid_speech": True,
                         "scores": {"total": 1.0, "p": 1.0, "fc": 1.0},
-                        "message": f"{role}: Không phát hiện tiếng người trong bản ghi âm (VAD)",
+                        "message": speech_msg,
                     }
                     return {
                         "mode": "single_speaker",
@@ -2096,15 +2201,51 @@ class SpeakingPipeline:
                         "dialogue": {"turns": []},
                     }
         except Exception as vad_e:
-            print(f"[{role}] VAD check warning: {vad_e}", flush=True)
+            print(f"[{role}] Speech gate warning: {vad_e}", flush=True)
 
-        # Trường hợp Read Aloud: đã có sẵn văn bản bài đọc chuẩn (reference_text)
-        # KHÔNG CẦN DÙNG WHISPER để nhận dạng đoán chữ! Đưa thẳng văn bản bài đọc vào assess_track
-        # để WavLM + SpeechOcean762 + L2-MDD so khớp âm vị học (forced-alignment).
+        # Layer 2 (Read Aloud): Fast greedy Whisper check verifies real reading + continuous coverage
+        # before forced-alignment SpeechOcean762 + L2-MDD scoring (prevents noise/off-topic 3-4 inflation).
         if task_type == "read_aloud" and reference_text and reference_text.strip():
             clean_ref = reference_text.strip()
-            print(f"[{role}] Read Aloud Mode: Bỏ qua Whisper ASR, sử dụng trực tiếp văn bản đề bài làm target text: {clean_ref[:60]}...", flush=True)
             try:
+                spoken_tr = ""
+                coverage = 1.0
+                if use_asr:
+                    self.ensure_stage("asr")
+                    ra_asr_cfg = {**(self._asr_cfg or {}), "beam_size": 1}
+                    ra_meta = transcribe_audio_with_meta(
+                        audio,
+                        asr_config=ra_asr_cfg,
+                        prompt=None,
+                        word_timestamps=False,
+                    )
+                    spoken_tr = (ra_meta.get("text") or "").strip()
+                    coverage = _compute_read_aloud_coverage(spoken_tr, clean_ref)
+                    if not spoken_tr or coverage < 0.08:
+                        print(
+                            f"[{role}] Read Aloud Gate: không phát hiện lời đọc khớp đề bài (coverage={coverage:.3f}, spoken='{spoken_tr[:40]}').",
+                            flush=True,
+                        )
+                        msg_ra = "Không phát hiện lời đọc khớp với đoạn văn đề bài trong bản ghi âm."
+                        student_data = {
+                            "role": role,
+                            "scored": True,
+                            "sentences": [],
+                            "sentence_count": 0,
+                            "transcript": "",
+                            "no_valid_speech": True,
+                            "read_aloud_coverage": coverage,
+                            "scores": {"total": 1.0, "p": 1.0, "fc": 1.0},
+                            "message": msg_ra,
+                        }
+                        return {
+                            "mode": "single_speaker",
+                            "duration_sec": audio_duration_sec,
+                            "student": student_data,
+                            "dialogue": {"turns": []},
+                        }
+
+                print(f"[{role}] Read Aloud Mode (coverage={coverage:.2f}): chấm forced-alignment với văn bản đề bài: {clean_ref[:60]}...", flush=True)
                 self.ensure_stage("score")
                 track = self.assess_track(
                     audio,
@@ -2114,6 +2255,20 @@ class SpeakingPipeline:
                     feedback_mode=self.feedback_mode,
                     duration_sec=audio_duration_sec,
                 )
+                scores_ra = dict(track["scores"] or {})
+                if coverage < 0.85:
+                    raw_p_ra = float(scores_ra.get("p", scores_ra.get("score_pronunciation", scores_ra.get("accuracy", 1.0))))
+                    scaled_p = _apply_read_aloud_completeness(raw_p_ra, coverage)
+                    scores_ra.update({
+                        "p": scaled_p,
+                        "accuracy": scaled_p,
+                        "total": scaled_p,
+                        "overall": scaled_p,
+                        "score_total": scaled_p,
+                        "score_pronunciation": scaled_p,
+                        "prosodic": scaled_p,
+                        "read_aloud_coverage": coverage,
+                    })
                 sentence_item = {
                     "index": 0,
                     "start_sec": 0.0,
@@ -2121,10 +2276,12 @@ class SpeakingPipeline:
                     "duration_sec": audio_duration_sec,
                     "audio": str(audio),
                     "transcript": clean_ref,
+                    "spoken_transcript": spoken_tr,
+                    "read_aloud_coverage": coverage,
                     "role": role,
                     "scored": True,
                     "eligibility_reason": "scored",
-                    "scores": track["scores"],
+                    "scores": scores_ra,
                     "errors": track["errors"],
                     "words_detail": track.get("words_detail", []),
                 }
@@ -2134,10 +2291,15 @@ class SpeakingPipeline:
                     "role": role,
                     "scored": True,
                     "sentences": sentences,
+                    "read_aloud_coverage": coverage,
                     **summary,
                 }
+                if coverage < 0.70:
+                    student_data["message"] = (
+                        f"Bạn mới đọc khớp khoảng {int(round(coverage * 100))}% nội dung đoạn văn đề bài."
+                    )
                 overall_tf = PronunciationScorer.generate_transformer_feedback(
-                    scores_pronunciation=track["scores"],
+                    scores_pronunciation=scores_ra,
                     errors_pronunciation=track["errors"],
                     transcript=clean_ref,
                 )
@@ -2439,8 +2601,9 @@ class SpeakingPipeline:
                 "sentences": [],
                 "sentence_count": 0,
                 "transcript": "",
+                "no_valid_speech": True,
                 "scores": {"total": 1.0, "p": 1.0, "fc": 1.0},
-                "message": f"{role}: không có lượt nói hợp lệ sau nhận diện",
+                "message": "Không phát hiện giọng nói hợp lệ sau khi phân tích bản ghi âm.",
             }
         else:
             summary = _build_summary(sentences)

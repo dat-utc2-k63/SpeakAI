@@ -405,7 +405,7 @@ _gpu_queue_count = 0
 
 
 def _resolve_classroom_analyzer():
-    """Build or reuse ClassroomLanguageAnalyzer sharing Whisper Large-v3-Turbo."""
+    """Build or reuse ClassroomLanguageAnalyzer with dedicated multilingual stock Whisper Large-v3-Turbo."""
     global _runtime_classroom_analyzer
     if _runtime_classroom_analyzer is not None:
         return _runtime_classroom_analyzer
@@ -414,24 +414,25 @@ def _resolve_classroom_analyzer():
     from classroom_lang.analyzer import ClassroomLanguageAnalyzer
 
     pipe = _get_runtime_pipeline()
-    transcriber = transcribe_mod._transcriber
-    if transcriber is None or not isinstance(transcriber, transcribe_mod.WhisperTranscriber):
-        base_asr = dict(getattr(pipe, "_asr_cfg", None) or {})
-        base_asr["engine"] = "faster-whisper"
-        base_asr["model_name"] = base_asr.get("model_name") or "large-v3-turbo"
-        base_asr["language"] = "auto"
-        base_asr["allowed_languages"] = ["en", "vi"]
-        transcriber = transcribe_mod.WhisperTranscriber(
-            model_name=base_asr["model_name"],
-            language="auto",
-            device=base_asr.get("device"),
-            torch_dtype=base_asr.get("torch_dtype", "float16"),
-            compute_type=base_asr.get("compute_type", "auto"),
-            asr_config=base_asr,
-            allowed_languages=["en", "vi"],
-        )
+    base_asr = dict(getattr(pipe, "_asr_cfg", None) or {})
+    target_device = base_asr.get("device") or getattr(pipe, "asr_device", None)
+    # Never reuse the fine-tuned English-only ASR singleton for classroom EN/VI LID
+    base_asr["engine"] = "faster-whisper"
+    base_asr["model_name"] = "large-v3-turbo"
+    base_asr["language"] = "auto"
+    base_asr["allowed_languages"] = ["en", "vi"]
+    transcriber = transcribe_mod.WhisperTranscriber(
+        model_name="large-v3-turbo",
+        language="auto",
+        device=target_device,
+        torch_dtype=base_asr.get("torch_dtype", "float16"),
+        compute_type=base_asr.get("compute_type", "auto"),
+        asr_config=base_asr,
+        allowed_languages=["en", "vi"],
+        prefer_finetuned=False,
+    )
 
-    _runtime_classroom_analyzer = ClassroomLanguageAnalyzer(transcriber=transcriber)
+    _runtime_classroom_analyzer = ClassroomLanguageAnalyzer(transcriber=transcriber, device=target_device)
     return _runtime_classroom_analyzer
 
 
@@ -717,6 +718,10 @@ def _clean_speaker_block(block: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
     }
     if block.get("message"):
         out["message"] = block["message"]
+    if block.get("no_valid_speech"):
+        out["no_valid_speech"] = True
+    if block.get("read_aloud_coverage") is not None:
+        out["read_aloud_coverage"] = round(float(block["read_aloud_coverage"]), 3)
     return out
 
 
@@ -1188,9 +1193,11 @@ def process_classroom_analysis(
     _gpu_queue_count = max(0, _gpu_queue_count - 1)
 
     pipe = None
+    analyzer = None
     try:
         pipe = _get_runtime_pipeline()
-        pipe.ensure_stage("asr")
+        # Park fine-tuned English-only ASR/scoring models to CPU before loading stock multilingual LID
+        pipe.ensure_stage("idle")
         analyzer = _resolve_classroom_analyzer()
         result = analyzer.analyze(
             conv_path,
@@ -1213,6 +1220,13 @@ def process_classroom_analysis(
                 os.remove(conv_path)
             except OSError:
                 pass
+        if analyzer is not None and getattr(analyzer, "_transcriber", None) is not None:
+            tr_obj = analyzer._transcriber
+            if hasattr(tr_obj, "to"):
+                try:
+                    tr_obj.to("cpu")
+                except Exception:
+                    pass
         if pipe is not None:
             pipe.ensure_stage("idle")
         _gpu_active_task = None

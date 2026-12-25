@@ -319,9 +319,9 @@ export async function detectVoiceActivity(
     minPeakAmp?: number;
   } = {},
 ) {
-  const minSpeechDuration = options.minSpeechDuration ?? 0.35;
-  const speechRmsThreshold = options.speechRmsThreshold ?? 0.012;
-  const minPeakAmp = options.minPeakAmp ?? 0.025;
+  const minSpeechDuration = options.minSpeechDuration ?? 0.25;
+  const speechRmsThreshold = options.speechRmsThreshold ?? 0.006;
+  const minPeakAmp = options.minPeakAmp ?? 0.012;
 
   if (!audioBlob || audioBlob.size === 0) {
     return {

@@ -48,14 +48,18 @@ def _local_whisper_ready(local_dir: Path = LOCAL_FINETUNED_WHISPER_DIR) -> bool:
     )
 
 
-def _resolve_whisper_model_name(model_name: Optional[str]) -> str:
+def _resolve_whisper_model_name(
+    model_name: Optional[str],
+    *,
+    prefer_finetuned: bool = True,
+) -> str:
     raw = (model_name or "").strip()
     if raw and os.path.isdir(raw) and os.path.isfile(os.path.join(raw, "model.bin")):
         return raw
 
     raw_lower = raw.lower()
     if not raw or raw_lower in LEGACY_WHISPER_ALIASES:
-        if _local_whisper_ready(LOCAL_FINETUNED_WHISPER_DIR):
+        if prefer_finetuned and _local_whisper_ready(LOCAL_FINETUNED_WHISPER_DIR):
             return str(LOCAL_FINETUNED_WHISPER_DIR)
         if _local_whisper_ready(LOCAL_CT2_WHISPER_DIR):
             return str(LOCAL_CT2_WHISPER_DIR)
@@ -68,7 +72,7 @@ def _resolve_whisper_model_name(model_name: Optional[str]) -> str:
         if _local_whisper_ready(cand):
             return str(cand)
         if raw.startswith("transformer_models") or raw.startswith("pretrained_models") or "\\" in raw:
-            if _local_whisper_ready(LOCAL_FINETUNED_WHISPER_DIR):
+            if prefer_finetuned and _local_whisper_ready(LOCAL_FINETUNED_WHISPER_DIR):
                 return str(LOCAL_FINETUNED_WHISPER_DIR)
             if _local_whisper_ready(LOCAL_CT2_WHISPER_DIR):
                 return str(LOCAL_CT2_WHISPER_DIR)
@@ -477,6 +481,7 @@ class WhisperTranscriber:
         asr_config: Optional[Dict[str, Any]] = None,
         allowed_languages: Optional[Sequence[str]] = None,
         cpu_threads: int = 0,
+        prefer_finetuned: bool = True,
     ):
         from faster_whisper import WhisperModel
 
@@ -500,7 +505,7 @@ class WhisperTranscriber:
             norm_allowed = [c for c in norm_allowed if c not in ("vi", "vie", "vietnamese")] or ["en"]
         self.allowed_languages: Tuple[str, ...] = tuple(norm_allowed or ["en"])
 
-        self.model_name = _resolve_whisper_model_name(model_name)
+        self.model_name = _resolve_whisper_model_name(model_name, prefer_finetuned=prefer_finetuned)
         self.max_new_tokens = int(max_new_tokens or asr_cfg.get("max_new_tokens", 440))
         self.beam_size = int(asr_cfg.get("beam_size", 5))
         self.patience = float(asr_cfg.get("patience", 1.0))
@@ -811,8 +816,8 @@ class WhisperTranscriber:
                     p_en = raw_en / denom
                     p_vi = raw_vi / denom
                 else:
-                    p_en = 0.5
-                    p_vi = 0.5
+                    p_en = 0.0
+                    p_vi = 0.0
                 p_ns = float(getattr(gen_res, "no_speech_prob", 0.0) or 0.0)
                 outputs.append({
                     "raw_en": raw_en,
@@ -900,8 +905,9 @@ class WhisperTranscriber:
                 stxt = (seg.text or "").strip()
                 if not stxt:
                     continue
+                nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
                 alp = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
-                if getattr(seg, "no_speech_prob", 0.0) >= 0.85 and alp <= -1.0:
+                if nsp >= 0.90 or (nsp >= 0.65 and alp <= -0.95) or alp <= -1.60:
                     continue
                 parts.append(stxt)
                 lps.append(alp)
