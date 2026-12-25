@@ -674,6 +674,8 @@ def _clean_turn_item(
         cleaned["eligibility_reason"] = elig
     if item.get("teacher_prompt"):
         cleaned["teacher_prompt"] = str(item["teacher_prompt"])
+    if item.get("qa_group_id") is not None:
+        cleaned["qa_group_id"] = int(item["qa_group_id"])
     if item.get("was_edited"):
         cleaned["was_edited"] = True
         if item.get("asr_before"):
@@ -718,6 +720,27 @@ def _clean_speaker_block(block: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
     return out
 
 
+def _clean_qa_group_item(group: Dict[str, Any]) -> Dict[str, Any]:
+    cleaned: Dict[str, Any] = {
+        "group_id": int(group.get("group_id", 0)),
+        "question_turn_ids": [int(x) for x in (group.get("question_turn_ids") or [])],
+        "student_turn_ids": [int(x) for x in (group.get("student_turn_ids") or [])],
+        "nudge_turn_ids": [int(x) for x in (group.get("nudge_turn_ids") or [])],
+        "turn_ids": [int(x) for x in (group.get("turn_ids") or [])],
+        "question_text": str(group.get("question_text") or ""),
+        "combined_student_text": str(group.get("combined_student_text") or ""),
+        "has_nudge": bool(group.get("has_nudge", False)),
+        "has_hesitation": bool(group.get("has_hesitation", False)),
+        "scored": bool(group.get("scored", False)),
+    }
+    if not cleaned["scored"] and group.get("skip_reason"):
+        cleaned["skip_reason"] = str(group["skip_reason"])
+    scores = _clean_scores_dict(group.get("scores"))
+    if scores:
+        cleaned["scores"] = scores
+    return cleaned
+
+
 def _sanitize_assessment_result(raw_result: Dict[str, Any], public_url: Optional[str]) -> Dict[str, Any]:
     """Produce a lean, frontend-ready assessment response with zero internal/duplicate bloat."""
     student = _clean_speaker_block(raw_result.get("student"))
@@ -725,14 +748,19 @@ def _sanitize_assessment_result(raw_result: Dict[str, Any], public_url: Optional
     mode = raw_result.get("mode", "single_speaker" if teacher is None else "teacher_student")
     include_audio = mode != "single_speaker"
 
-    raw_turns = (raw_result.get("dialogue") or {}).get("turns") or []
+    raw_dialogue = raw_result.get("dialogue") or {}
+    raw_turns = raw_dialogue.get("turns") or []
     cleaned_turns = [_clean_turn_item(t, public_url, include_audio=include_audio) for t in raw_turns]
+    dialogue_out: Dict[str, Any] = {"turns": cleaned_turns}
+    raw_qa_groups = raw_dialogue.get("qa_groups") or []
+    if isinstance(raw_qa_groups, list) and raw_qa_groups:
+        dialogue_out["qa_groups"] = [_clean_qa_group_item(g) for g in raw_qa_groups if isinstance(g, dict)]
 
     out: Dict[str, Any] = {
         "mode": mode,
         "duration_sec": round(float(raw_result.get("duration_sec") or 0.0), 2),
         "student": student,
-        "dialogue": {"turns": cleaned_turns},
+        "dialogue": dialogue_out,
     }
     if raw_result.get("transcript_reviewed"):
         out["transcript_reviewed"] = True

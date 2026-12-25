@@ -16,7 +16,7 @@ import {
   Waves,
 } from 'lucide-react';
 import { formatScoreValue, getIeltsBandLabel } from '@/lib/utils';
-import type { AiEvalResult, DialogueTurn, WordDetailItem } from '@/lib/types';
+import type { AiEvalResult, DialogueQaGroup, DialogueTurn, WordDetailItem } from '@/lib/types';
 
 function SafeSummaryLines({ text }: { text: string }) {
   const lines = String(text || '').split('\n');
@@ -323,7 +323,222 @@ export function WordPronunciationHighlight({
   );
 }
 
-export function DialogueTimeline({ turns }: { turns: DialogueTurn[] }) {
+function renderTurnBubble(
+  turn: DialogueTurn,
+  idx: number,
+  opts?: { compact?: boolean; isNudge?: boolean; hideScoreChips?: boolean },
+) {
+  const isTeacher = turn.role === 'teacher';
+  const sc = turn.scores;
+  const hasScores = Boolean(
+    !opts?.hideScoreChips &&
+      turn.scored &&
+      sc &&
+      (sc.total !== undefined || sc.score_total !== undefined || sc.overall !== undefined),
+  );
+  const totalVal = sc?.overall ?? sc?.score_total ?? sc?.total ?? 0;
+  const pVal = sc?.p ?? sc?.score_pronunciation ?? sc?.accuracy;
+  const fcVal = sc?.fc ?? sc?.score_fluency_coherence ?? sc?.context;
+  const lrVal = sc?.lr ?? sc?.score_lexical ?? sc?.lexical;
+  const graVal = sc?.gra ?? sc?.score_grammar ?? sc?.grammar;
+  const badPhonemes = (turn.errors?.phonemes || []).filter(
+    (p) => p.is_suspicious || (p.error_probability !== undefined && p.error_probability >= 0.5),
+  );
+
+  const wordsWithFeedback = new Map<string, 'warning' | 'bad'>();
+  const feedbackItems: Array<{
+    contrast: string;
+    word?: string;
+    ruleName?: string;
+    tipText?: string;
+  }> = [];
+  const seen = new Set<string>();
+
+  for (const p of badPhonemes) {
+    const targetIpa = p.target_ipa || (p.phoneme ? `/${p.phoneme}/` : '');
+    const actualIpa = p.actual_ipa || '';
+    const contrast =
+      actualIpa && actualIpa !== targetIpa ? `${targetIpa} → ${actualIpa}` : targetIpa;
+    const ruleName = p.rule_name_vi ? p.rule_name_vi.split('(')[0].trim() : '';
+    const tipText = p.articulatory_tip || p.tip || '';
+    const dedupKey = `${contrast}_${p.word || ''}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    if (p.word) {
+      const wKey = p.word.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const sev: 'warning' | 'bad' =
+        p.severity === 'critical' || p.severity === 'bad' ? 'bad' : 'warning';
+      if (!wordsWithFeedback.has(wKey) || sev === 'bad') {
+        wordsWithFeedback.set(wKey, sev);
+      }
+    }
+
+    feedbackItems.push({ contrast, word: p.word, ruleName, tipText });
+  }
+
+  const words: WordDetailItem[] =
+    turn.words_detail && turn.words_detail.length > 0
+      ? turn.words_detail
+      : (turn.transcript || '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((w) => ({ word: w, status: 'good' }));
+
+  const compact = Boolean(opts?.compact);
+
+  return (
+    <div key={idx} className="flex items-start gap-2.5 sm:gap-3">
+      {isTeacher && !compact && (
+        <div className="hidden sm:flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-blue-200 bg-blue-50 text-blue-600">
+          <Presentation className="h-4 w-4" />
+        </div>
+      )}
+
+      <div
+        className={`speech-bubble-enhanced flex-1 min-w-0 ${
+          isTeacher ? 'teacher-bubble-enhanced' : 'student-bubble-enhanced'
+        } ${opts?.isNudge ? 'border-amber-200 bg-amber-50/70' : ''}`}
+      >
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+            {isTeacher ? (
+              <>
+                <Presentation className={`h-3.5 w-3.5 ${opts?.isNudge ? 'text-amber-600' : 'text-blue-600'}`} />
+                <span>{opts?.isNudge ? 'GV gợi ý / nhắc' : 'Giáo viên'}</span>
+              </>
+            ) : (
+              <>
+                <GraduationCap className="h-3.5 w-3.5 text-sky-600" />
+                <span>Học viên</span>
+              </>
+            )}
+          </div>
+
+          {hasScores && sc ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+              <span
+                className="rounded-md bg-slate-900 px-2.5 py-0.5 font-semibold text-white"
+                title="Điểm IELTS tổng của câu (Overall)"
+              >
+                Tổng: {Number(totalVal).toFixed(1)}
+              </span>
+              <span
+                className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700"
+                title="Phát âm (Pronunciation - P)"
+              >
+                P: {Number(pVal ?? totalVal).toFixed(1)}
+              </span>
+              <span
+                className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 font-semibold text-blue-700"
+                title="Lưu loát & Mạch lạc (Fluency & Coherence - FC)"
+              >
+                FC: {Number(fcVal ?? totalVal).toFixed(1)}
+              </span>
+              {lrVal != null && (
+                <span
+                  className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-700"
+                  title="Vốn từ vựng (Lexical Resource - LR)"
+                >
+                  LR: {Number(lrVal).toFixed(1)}
+                </span>
+              )}
+              {graVal != null && (
+                <span
+                  className="rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-semibold text-slate-700"
+                  title="Ngữ pháp & Cấu trúc (Grammar - GRA)"
+                >
+                  GRA: {Number(graVal).toFixed(1)}
+                </span>
+              )}
+            </div>
+          ) : opts?.hideScoreChips && turn.scored && pVal != null ? (
+            <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-700">
+              P lượt này: {Number(pVal).toFixed(1)}
+            </span>
+          ) : !opts?.hideScoreChips ? (
+            <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-500">
+              {turn.eligibility_reason === 'short_backchannel'
+                ? 'Từ đệm (Không chấm)'
+                : turn.eligibility_reason === 'too_short'
+                  ? 'Lượt nói ngắn (Không chấm)'
+                  : 'Không chấm điểm'}
+            </span>
+          ) : null}
+        </div>
+
+        {isTeacher && !turn.scored ? (
+          <p className="py-1 text-sm text-slate-800">{turn.transcript}</p>
+        ) : (
+          <div className="word-token-stream">
+            {words.map((w, wIdx) => {
+              const wKey = (w.word || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+              const fbStatus = wordsWithFeedback.get(wKey);
+              const status = fbStatus || 'good';
+              const titleText = `${w.word}${w.word_ipa ? ` · ${w.word_ipa}` : ''}${
+                fbStatus ? ' (Có âm vị cần lưu ý)' : ' (Phát âm đạt chuẩn)'
+              }`;
+              return (
+                <div key={wIdx} className={`word-token ${status}`} title={titleText}>
+                  <span className="word-text">{w.word}</span>
+                  {w.word_ipa && <span className="word-ipa">{w.word_ipa}</span>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {feedbackItems.length > 0 && (
+          <div className="clean-feedback-box mt-2.5">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase text-amber-800">
+              <Waves className="size-3.5" />
+              Gợi ý sửa phát âm
+            </div>
+            <div className="space-y-1 text-xs text-slate-700">
+              {feedbackItems.map((fi, fIdx) => (
+                <div key={fIdx} className="flex flex-wrap items-center gap-1.5">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  <span className="font-bold text-slate-900">{fi.contrast}</span>
+                  {fi.word && (
+                    <span>
+                      trong <strong>&ldquo;{fi.word}&rdquo;</strong>
+                    </span>
+                  )}
+                  {fi.ruleName && <span className="rule-tag">{fi.ruleName}</span>}
+                  {fi.tipText && <span className="italic text-slate-600">— {fi.tipText}</span>}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {turn.audio && (
+          <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5">
+            <Volume2 className="h-4 w-4 shrink-0 text-sky-600" />
+            <audio controls src={turn.audio} className="h-8 w-full" />
+          </div>
+        )}
+      </div>
+
+      {!isTeacher && !compact && (
+        <div className="hidden sm:flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-sky-200 bg-sky-50 text-sky-600">
+          <GraduationCap className="h-4 w-4" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function DialogueTimeline({
+  turns,
+  qaGroups,
+}: {
+  turns: DialogueTurn[];
+  qaGroups?: DialogueQaGroup[];
+}) {
+  const hasQaGroups = Array.isArray(qaGroups) && qaGroups.length > 0;
+  const [viewMode, setViewMode] = React.useState<'qa' | 'timeline'>(hasQaGroups ? 'qa' : 'timeline');
+
   if (!turns || turns.length === 0) {
     return (
       <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center text-sm text-slate-500">
@@ -332,200 +547,168 @@ export function DialogueTimeline({ turns }: { turns: DialogueTurn[] }) {
     );
   }
 
-  return (
-    <div className="timeline space-y-4">
-      {turns.map((turn, idx) => {
-        const isTeacher = turn.role === 'teacher';
-        const sc = turn.scores;
-        const hasScores = Boolean(
-          turn.scored && sc && (sc.total !== undefined || sc.score_total !== undefined || sc.overall !== undefined),
-        );
-        const totalVal = sc?.overall ?? sc?.score_total ?? sc?.total ?? 0;
-        const pVal = sc?.p ?? sc?.score_pronunciation ?? sc?.accuracy;
-        const fcVal = sc?.fc ?? sc?.score_fluency_coherence ?? sc?.context;
-        const lrVal = sc?.lr ?? sc?.score_lexical ?? sc?.lexical;
-        const graVal = sc?.gra ?? sc?.score_grammar ?? sc?.grammar;
-        const badPhonemes = (turn.errors?.phonemes || []).filter(
-          (p) => p.is_suspicious || (p.error_probability !== undefined && p.error_probability >= 0.5),
-        );
+  const showQaView = hasQaGroups && viewMode === 'qa';
 
-        const wordsWithFeedback = new Map<string, 'warning' | 'bad'>();
-        const feedbackItems: Array<{
-          contrast: string;
-          word?: string;
-          ruleName?: string;
-          tipText?: string;
-        }> = [];
-        const seen = new Set<string>();
+  // Compute chronological items for QA view so uncovered greeting/closing turns stay visible
+  const renderQaContent = () => {
+    const groups = qaGroups || [];
+    const covered = new Set<number>();
+    groups.forEach((g) => {
+      (g.turn_ids || []).forEach((id) => {
+        if (id >= 1 && id <= turns.length) covered.add(id);
+      });
+    });
 
-        for (const p of badPhonemes) {
-          const targetIpa = p.target_ipa || (p.phoneme ? `/${p.phoneme}/` : '');
-          const actualIpa = p.actual_ipa || '';
-          const contrast =
-            actualIpa && actualIpa !== targetIpa ? `${targetIpa} → ${actualIpa}` : targetIpa;
-          const ruleName = p.rule_name_vi ? p.rule_name_vi.split('(')[0].trim() : '';
-          const tipText = p.articulatory_tip || p.tip || '';
-          const dedupKey = `${contrast}_${p.word || ''}`;
-          if (seen.has(dedupKey)) continue;
-          seen.add(dedupKey);
+    const timelineItems: Array<
+      | { kind: 'group'; sortKey: number; group: DialogueQaGroup }
+      | { kind: 'turn'; sortKey: number; idx: number; turn: DialogueTurn }
+    > = [];
 
-          if (p.word) {
-            const wKey = p.word.toLowerCase().replace(/[^a-z0-9]/g, '');
-            const sev: 'warning' | 'bad' =
-              p.severity === 'critical' || p.severity === 'bad' ? 'bad' : 'warning';
-            if (!wordsWithFeedback.has(wKey) || sev === 'bad') {
-              wordsWithFeedback.set(wKey, sev);
-            }
+    for (const g of groups) {
+      const validIds = (g.turn_ids || []).filter((id) => id >= 1 && id <= turns.length);
+      if (validIds.length === 0) continue;
+      timelineItems.push({ kind: 'group', sortKey: validIds[0], group: g });
+    }
+    turns.forEach((t, idx) => {
+      const tid = idx + 1;
+      if (!covered.has(tid)) {
+        timelineItems.push({ kind: 'turn', sortKey: tid, idx, turn: t });
+      }
+    });
+    timelineItems.sort((a, b) => a.sortKey - b.sortKey);
+
+    return (
+      <div className="space-y-4">
+        {timelineItems.map((item) => {
+          if (item.kind === 'turn') {
+            return renderTurnBubble(item.turn, item.idx);
           }
 
-          feedbackItems.push({ contrast, word: p.word, ruleName, tipText });
-        }
+          const g = item.group;
+          const sc = g.scores;
+          const nudgeSet = new Set(g.nudge_turn_ids || []);
+          const childIds = (g.turn_ids || []).filter((id) => id >= 1 && id <= turns.length);
+          const hasScores = Boolean(
+            g.scored && sc && (sc.overall !== undefined || sc.score_total !== undefined || sc.total !== undefined),
+          );
+          const totalVal = sc?.overall ?? sc?.score_total ?? sc?.total ?? 0;
+          const pVal = sc?.p ?? sc?.score_pronunciation ?? sc?.accuracy;
+          const fcVal = sc?.fc ?? sc?.score_fluency_coherence ?? sc?.context;
+          const lrVal = sc?.lr ?? sc?.score_lexical ?? sc?.lexical;
+          const graVal = sc?.gra ?? sc?.score_grammar ?? sc?.grammar;
 
-        const words: WordDetailItem[] =
-          turn.words_detail && turn.words_detail.length > 0
-            ? turn.words_detail
-            : (turn.transcript || '')
-                .split(/\s+/)
-                .filter(Boolean)
-                .map((w) => ({ word: w, status: 'good' }));
-
-        return (
-          <div key={idx} className="flex items-start gap-2.5 sm:gap-3">
-            {isTeacher && (
-              <div className="hidden sm:flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-blue-200 bg-blue-50 text-blue-600">
-                <Presentation className="h-4 w-4" />
-              </div>
-            )}
-
+          return (
             <div
-              className={`speech-bubble-enhanced flex-1 min-w-0 ${
-                isTeacher ? 'teacher-bubble-enhanced' : 'student-bubble-enhanced'
-              }`}
+              key={`qa-${g.group_id}`}
+              className="rounded-2xl border border-slate-200 bg-slate-50/50 p-3.5 sm:p-4 space-y-3"
             >
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                  {isTeacher ? (
-                    <>
-                      <Presentation className="h-3.5 w-3.5 text-blue-600" />
-                      <span>Giáo viên</span>
-                    </>
-                  ) : (
-                    <>
-                      <GraduationCap className="h-3.5 w-3.5 text-sky-600" />
-                      <span>Học viên</span>
-                    </>
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200/80 pb-2.5">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded-md bg-blue-600 px-2 py-0.5 text-[11px] font-bold text-white">
+                      Câu hỏi #{g.group_id}
+                    </span>
+                    {g.has_nudge && (
+                      <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                        GV nhắc / gợi ý
+                      </span>
+                    )}
+                    {g.has_hesitation && (
+                      <span className="rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
+                        Ngập ngừng / hỏi lại
+                      </span>
+                    )}
+                    {!g.scored && (
+                      <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-500">
+                        Không chấm điểm
+                      </span>
+                    )}
+                  </div>
+                  {g.question_text && (
+                    <p className="text-sm font-semibold text-slate-800">{g.question_text}</p>
                   )}
                 </div>
 
-                {hasScores && sc ? (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
-                    <span
-                      className="rounded-md bg-slate-900 px-2.5 py-0.5 font-semibold text-white"
-                      title="Điểm IELTS tổng của câu (Overall)"
-                    >
+                {hasScores && sc && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums shrink-0">
+                    <span className="rounded-md bg-slate-900 px-2.5 py-0.5 font-semibold text-white">
                       Tổng: {Number(totalVal).toFixed(1)}
                     </span>
-                    <span
-                      className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700"
-                      title="Phát âm (Pronunciation - P)"
-                    >
+                    <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700">
                       P: {Number(pVal ?? totalVal).toFixed(1)}
                     </span>
-                    <span
-                      className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 font-semibold text-blue-700"
-                      title="Lưu loát & Mạch lạc (Fluency & Coherence - FC)"
-                    >
+                    <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 font-semibold text-blue-700">
                       FC: {Number(fcVal ?? totalVal).toFixed(1)}
                     </span>
                     {lrVal != null && (
-                      <span
-                        className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-700"
-                        title="Vốn từ vựng (Lexical Resource - LR)"
-                      >
+                      <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-700">
                         LR: {Number(lrVal).toFixed(1)}
                       </span>
                     )}
                     {graVal != null && (
-                      <span
-                        className="rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-semibold text-slate-700"
-                        title="Ngữ pháp & Cấu trúc (Grammar - GRA)"
-                      >
+                      <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 font-semibold text-slate-700">
                         GRA: {Number(graVal).toFixed(1)}
                       </span>
                     )}
                   </div>
-                ) : (
-                  <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-500">
-                    {turn.eligibility_reason === 'short_backchannel'
-                      ? 'Từ đệm (Không chấm)'
-                      : turn.eligibility_reason === 'too_short'
-                        ? 'Lượt nói ngắn (Không chấm)'
-                        : 'Không chấm điểm'}
-                  </span>
                 )}
               </div>
 
-              {isTeacher && !turn.scored ? (
-                <p className="py-1 text-sm text-slate-800">{turn.transcript}</p>
-              ) : (
-                <div className="word-token-stream">
-                  {words.map((w, wIdx) => {
-                    const wKey = (w.word || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-                    const fbStatus = wordsWithFeedback.get(wKey);
-                    const status = fbStatus || 'good';
-                    const titleText = `${w.word}${w.word_ipa ? ` · ${w.word_ipa}` : ''}${
-                      fbStatus ? ' (Có âm vị cần lưu ý)' : ' (Phát âm đạt chuẩn)'
-                    }`;
-                    return (
-                      <div key={wIdx} className={`word-token ${status}`} title={titleText}>
-                        <span className="word-text">{w.word}</span>
-                        {w.word_ipa && <span className="word-ipa">{w.word_ipa}</span>}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {feedbackItems.length > 0 && (
-                <div className="clean-feedback-box mt-2.5">
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase text-amber-800">
-                    <Waves className="size-3.5" />
-                    Gợi ý sửa phát âm
-                  </div>
-                  <div className="space-y-1 text-xs text-slate-700">
-                    {feedbackItems.map((fi, fIdx) => (
-                      <div key={fIdx} className="flex flex-wrap items-center gap-1.5">
-                        <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-                        <span className="font-bold text-slate-900">{fi.contrast}</span>
-                        {fi.word && (
-                          <span>
-                            trong <strong>&ldquo;{fi.word}&rdquo;</strong>
-                          </span>
-                        )}
-                        {fi.ruleName && <span className="rule-tag">{fi.ruleName}</span>}
-                        {fi.tipText && <span className="italic text-slate-600">— {fi.tipText}</span>}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {turn.audio && (
-                <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5">
-                  <Volume2 className="h-4 w-4 shrink-0 text-sky-600" />
-                  <audio controls src={turn.audio} className="h-8 w-full" />
-                </div>
-              )}
-            </div>
-
-            {!isTeacher && (
-              <div className="hidden sm:flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-sky-200 bg-sky-50 text-sky-600">
-                <GraduationCap className="h-4 w-4" />
+              <div className="space-y-2.5">
+                {childIds.map((tid) => {
+                  const t = turns[tid - 1];
+                  return renderTurnBubble(t, tid - 1, {
+                    compact: true,
+                    isNudge: nudgeSet.has(tid),
+                    hideScoreChips: true,
+                  });
+                })}
               </div>
-            )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-3">
+      {hasQaGroups && (
+        <div className="flex items-center justify-end">
+          <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => setViewMode('qa')}
+              className={`rounded-lg px-3 py-1 transition-colors ${
+                viewMode === 'qa'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Theo câu hỏi (Q&amp;A)
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('timeline')}
+              className={`rounded-lg px-3 py-1 transition-colors ${
+                viewMode === 'timeline'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Timeline từng lượt
+            </button>
           </div>
-        );
-      })}
+        </div>
+      )}
+
+      {showQaView ? (
+        renderQaContent()
+      ) : (
+        <div className="timeline space-y-4">
+          {turns.map((turn, idx) => renderTurnBubble(turn, idx))}
+        </div>
+      )}
     </div>
   );
 }

@@ -313,8 +313,21 @@ class ReviewDatasetTests(unittest.TestCase):
             {"turn_id": 3, "role": "student", "transcript": "uhm noise", "deleted": True},
         ]
 
-        with patch("infer.hybrid_nlp_scorer.call_single_llm_assessment", return_value={1: {"scorable": True, "fc": 7.5, "lr": 7.5, "gra": 7.5}}), \
-             patch("infer.hybrid_nlp_scorer.evaluate_conversation_linguistics", side_effect=lambda sents, **kw: sents), \
+        grouped_mock = {
+            "groups": [
+                {
+                    "q_ids": [1],
+                    "s_ids": [2],
+                    "nudge_ids": [],
+                    "has_hesitation": False,
+                    "has_nudge": False,
+                    "fc": 7.5,
+                    "lr": 7.5,
+                    "gra": 7.5,
+                }
+            ]
+        }
+        with patch("infer.hybrid_nlp_scorer.call_grouped_dialogue_assessment", return_value=grouped_mock), \
              patch("models.pronunciation_scorer.PronunciationScorer.generate_transformer_feedback", return_value={"summary": "ok", "tips": []}):
             res = pipe.score_confirmed_conversation(prepared, confirmed)
 
@@ -325,6 +338,9 @@ class ReviewDatasetTests(unittest.TestCase):
         self.assertEqual(res["student"]["sentences"][0]["transcript"], "I like sushi.")
         self.assertEqual(res["student"]["sentences"][0]["teacher_prompt"], "What food do you like?")
         self.assertEqual(len(res["dialogue"]["turns"]), 2)
+        self.assertEqual(len(res["dialogue"]["qa_groups"]), 1)
+        self.assertEqual(res["dialogue"]["qa_groups"][0]["student_turn_ids"], [2])
+        self.assertEqual(res["dialogue"]["turns"][1]["qa_group_id"], 1)
         self.assertNotIn("was_edited", res["dialogue"]["turns"][0])
         self.assertTrue(res["dialogue"]["turns"][1]["was_edited"])
         self.assertEqual(res["dialogue"]["turns"][1]["asr_before"], "I like sausage.")
@@ -559,6 +575,126 @@ class ReviewDatasetTests(unittest.TestCase):
             self.assertEqual(vf.shape, (16,))
             self.assertAlmostEqual(float(np.linalg.norm(vf)), 1.0, places=5)
             self.assertGreater(float(np.dot(vf, vo)), 0.999)
+
+    def test_validate_and_normalize_qa_groups_dedup_recover_promote_and_fallback(self):
+        from infer.hybrid_nlp_scorer import build_dialogue_timeline, validate_and_normalize_qa_groups
+
+        teacher = [
+            {"index": 1, "start_sec": 0.0, "end_sec": 1.0, "transcript": "What is your favorite fruit?"},
+            {"index": 2, "start_sec": 3.0, "end_sec": 3.5, "transcript": "Fruit."},
+            {"index": 3, "start_sec": 7.0, "end_sec": 8.0, "transcript": "What color do you like?"},
+        ]
+        student = [
+            {"index": 1, "start_sec": 1.2, "end_sec": 2.5, "scored": True, "transcript": "Fruit or food?"},
+            {"index": 2, "start_sec": 3.8, "end_sec": 6.0, "scored": True, "transcript": "My favorite fruit is coconut."},
+            {"index": 3, "start_sec": 8.2, "end_sec": 9.5, "scored": True, "transcript": "I like pink."},
+            {"index": 4, "start_sec": 9.8, "end_sec": 10.1, "scored": False, "transcript": "uh"},
+        ]
+        timeline = build_dialogue_timeline(teacher, student)
+        # Timeline IDs: 1:T, 2:S(Fruit or food), 3:T(Fruit), 4:S(coconut), 5:T(color), 6:S(pink), 7:S(uh, ineligible)
+        self.assertEqual(len(timeline), 7)
+        self.assertFalse(timeline[6]["eligible"])
+
+        raw_groups = [
+            # Put intervening teacher turn 3 into q_ids (should promote to nudge_ids) and include ineligible 7
+            {"q_ids": [1, 3], "s_ids": [2, 4, 7], "nudge_ids": [99], "fc": 3.2, "lr": 3.4, "gra": 3.8},
+            # Duplicate s_id 4 only -> should be dropped
+            {"q_ids": [1], "s_ids": [4], "nudge_ids": [], "fc": 5.0, "lr": 5.0, "gra": 5.0},
+            # s_id 6 intentionally omitted -> should be auto-recovered with preceding q_id=5
+        ]
+        norm = validate_and_normalize_qa_groups(raw_groups, timeline)
+        self.assertEqual(len(norm), 2)
+        self.assertEqual(norm[0]["question_turn_ids"], [1])
+        self.assertEqual(norm[0]["nudge_turn_ids"], [3])
+        self.assertEqual(norm[0]["student_turn_ids"], [2, 4])
+        self.assertEqual(norm[0]["turn_ids"], [1, 2, 3, 4])
+        self.assertTrue(norm[0]["has_nudge"])
+        self.assertEqual(norm[1]["question_turn_ids"], [5])
+        self.assertEqual(norm[1]["student_turn_ids"], [6])
+        self.assertIsNone(norm[1]["llm_fc"])
+
+        # Full empty fallback -> 1 standalone group per eligible student turn
+        fb = validate_and_normalize_qa_groups(None, timeline)
+        self.assertEqual([g["student_turn_ids"] for g in fb], [[2], [4], [6]])
+
+    def test_evaluate_grouped_word_weighted_pr_summary_and_phatic_guard(self):
+        from infer.hybrid_nlp_scorer import evaluate_grouped_conversation_linguistics
+        from infer.pipeline import _build_summary
+
+        teacher = [
+            {"index": 1, "start_sec": 0.0, "end_sec": 1.0, "transcript": "How many people are in your family?"},
+            {"index": 2, "start_sec": 2.5, "end_sec": 3.0, "transcript": "There are."},
+            {"index": 3, "start_sec": 6.0, "end_sec": 7.0, "transcript": "Goodbye!"},
+        ]
+        student = [
+            {"index": 1, "start_sec": 1.2, "end_sec": 2.2, "scored": True, "transcript": "Three people", "scores": {"p_continuous": 3.0, "fc_acoustic": 3.0}},
+            {"index": 2, "start_sec": 3.2, "end_sec": 5.5, "scored": True, "transcript": "There are three people in family", "scores": {"p_continuous": 5.0, "fc_acoustic": 5.0}},
+            {"index": 3, "start_sec": 7.2, "end_sec": 7.8, "scored": True, "transcript": "Bye", "scores": {"p_continuous": 6.0, "fc_acoustic": 6.0}},
+        ]
+        # Timeline: 1:T, 2:S(2w, P=3.0), 3:T(nudge), 4:S(6w, P=5.0), 5:T(Goodbye), 6:S(Bye)
+        precomputed = {
+            "groups": [
+                {"q_ids": [1], "s_ids": [2, 4], "nudge_ids": [3], "has_hesitation": True, "has_nudge": True, "fc": 3.0, "lr": 3.4, "gra": 3.6},
+                {"q_ids": [5], "s_ids": [6], "nudge_ids": [], "scorable": False, "skip_reason": "phatic"},
+            ]
+        }
+        sents, groups = evaluate_grouped_conversation_linguistics(student, teacher, precomputed_grouped_llm=precomputed)
+        self.assertEqual(len(groups), 2)
+        g1, g2 = groups[0], groups[1]
+        self.assertTrue(g1["scored"])
+        self.assertEqual(g1["question_turn_ids"], [1])
+        self.assertEqual(g1["nudge_turn_ids"], [3])
+        self.assertEqual(g1["student_turn_ids"], [2, 4])
+        # Word-weighted PR: (2 * 3.0 + 6 * 5.0) / 8 = 4.5
+        self.assertAlmostEqual(g1["scores"]["p"], 4.5, places=1)
+        # Word-weighted fc_ac: 4.5; 0.80 * 3.0 + 0.20 * 4.5 = 3.3
+        self.assertAlmostEqual(g1["scores"]["fc"], 3.3, places=1)
+        self.assertAlmostEqual(g1["scores"]["lr"], 3.4, places=1)
+        self.assertAlmostEqual(g1["scores"]["gra"], 3.6, places=1)
+        self.assertFalse(g2["scored"])
+        self.assertFalse(sents[2]["scored"])
+        self.assertEqual(sents[2]["eligibility_reason"], "non_substantive:phatic")
+
+        summary = _build_summary(sents, qa_groups=groups)
+        self.assertEqual(summary["scored_qa_group_count"], 1)
+        self.assertAlmostEqual(summary["scores"]["p"], 4.5, places=1)
+        self.assertAlmostEqual(summary["scores"]["fc"], 3.3, places=1)
+
+    def test_sanitize_assessment_result_preserves_turns_and_qa_groups(self):
+        import backend_api
+
+        raw = {
+            "mode": "teacher_student",
+            "duration_sec": 12.345,
+            "student": {"role": "student", "scored": True, "transcript": "Hello", "scores": {"p": 4.2, "fc": 3.5, "lr": 3.4, "gra": 3.6, "overall": 3.7}},
+            "teacher": {"role": "teacher", "scored": False, "transcript": "Hi", "scores": {}},
+            "dialogue": {
+                "turns": [
+                    {"role": "teacher", "start_sec": 0.0, "end_sec": 1.0, "duration_sec": 1.0, "transcript": "Hi", "scored": False},
+                    {"role": "student", "start_sec": 1.2, "end_sec": 2.5, "duration_sec": 1.3, "transcript": "Hello", "scored": True, "qa_group_id": 1, "scores": {"p": 4.2, "fc": 3.5, "lr": 3.4, "gra": 3.6, "overall": 3.7}},
+                ],
+                "qa_groups": [
+                    {
+                        "group_id": 1,
+                        "question_turn_ids": [1],
+                        "student_turn_ids": [2],
+                        "nudge_turn_ids": [],
+                        "turn_ids": [1, 2],
+                        "question_text": "Hi",
+                        "combined_student_text": "Hello",
+                        "has_nudge": False,
+                        "has_hesitation": False,
+                        "scored": True,
+                        "scores": {"p": 4.2, "fc": 3.5, "lr": 3.4, "gra": 3.6, "overall": 3.7},
+                    }
+                ],
+            },
+        }
+        cleaned = backend_api._sanitize_assessment_result(raw, public_url=None)
+        self.assertEqual(len(cleaned["dialogue"]["turns"]), 2)
+        self.assertEqual(cleaned["dialogue"]["turns"][1]["qa_group_id"], 1)
+        self.assertEqual(len(cleaned["dialogue"]["qa_groups"]), 1)
+        self.assertEqual(cleaned["dialogue"]["qa_groups"][0]["scores"]["fc"], 3.5)
 
 
 if __name__ == "__main__":
