@@ -16,7 +16,13 @@ import {
   Waves,
 } from 'lucide-react';
 import { formatScoreValue, getIeltsBandLabel } from '@/lib/utils';
-import type { AiEvalResult, DialogueQaGroup, DialogueTurn, WordDetailItem } from '@/lib/types';
+import type {
+  AiEvalResult,
+  AssessmentResultJson,
+  DialogueQaGroup,
+  DialogueTurn,
+  WordDetailItem,
+} from '@/lib/types';
 
 function SafeSummaryLines({ text }: { text: string }) {
   const lines = String(text || '').split('\n');
@@ -230,49 +236,83 @@ export function ComprehensiveAiFeedback({ aiEval, otf, scores }: ComprehensiveAi
   );
 }
 
-export function WordPronunciationHighlight({
-  resultJson,
-  fallbackTranscript = '',
-}: {
-  resultJson?: { dialogue?: { turns?: DialogueTurn[] }; turns?: DialogueTurn[] } | null;
-  fallbackTranscript?: string;
-}) {
-  const turns = (resultJson?.dialogue?.turns || resultJson?.turns || []).filter(
-    (t) => t && t.role !== 'teacher',
-  );
+interface PronunciationFeedbackItem {
+  key: string;
+  contrast: string;
+  word?: string;
+  ruleName?: string;
+  tipText?: string;
+}
+
+function extractPronunciationFeedback(turns: DialogueTurn[]): {
+  words: WordDetailItem[];
+  wordsStatusMap: Map<string, 'warning' | 'bad'>;
+  feedbackItems: PronunciationFeedbackItem[];
+  hasScoredTurn: boolean;
+} {
   const words: WordDetailItem[] = [];
-  const badPhonemes: NonNullable<NonNullable<DialogueTurn['errors']>['phonemes']> = [];
+  const wordsStatusMap = new Map<string, 'warning' | 'bad'>();
+  const feedbackItems: PronunciationFeedbackItem[] = [];
+  const seen = new Set<string>();
+  let hasScoredTurn = false;
+
   for (const t of turns) {
+    if (!t) continue;
+    if (t.scored) hasScoredTurn = true;
     if (Array.isArray(t.words_detail) && t.words_detail.length > 0) {
       words.push(...t.words_detail);
     }
     const phs = t.errors?.phonemes || [];
     for (const p of phs) {
-      if (p.is_suspicious || (p.error_probability !== undefined && p.error_probability >= 0.6)) {
-        badPhonemes.push(p);
+      if (!(p.is_suspicious || (p.error_probability !== undefined && p.error_probability >= 0.5))) {
+        continue;
       }
+      const targetIpa = p.target_ipa || (p.phoneme ? `/${p.phoneme}/` : '');
+      const actualIpa = p.actual_ipa || '';
+      const contrast =
+        actualIpa && actualIpa !== targetIpa ? `${targetIpa} → ${actualIpa}` : targetIpa;
+      const ruleName = p.rule_name_vi ? p.rule_name_vi.split('(')[0].trim() : '';
+      const tipText = p.articulatory_tip || p.tip || '';
+      const dedupKey = `${contrast}_${p.word || ''}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+
+      if (p.word) {
+        const wKey = p.word.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const sev: 'warning' | 'bad' =
+          p.severity === 'critical' || p.severity === 'bad' ? 'bad' : 'warning';
+        if (!wordsStatusMap.has(wKey) || sev === 'bad') {
+          wordsStatusMap.set(wKey, sev);
+        }
+      }
+
+      feedbackItems.push({ key: dedupKey, contrast, word: p.word, ruleName, tipText });
     }
   }
+
+  return { words, wordsStatusMap, feedbackItems, hasScoredTurn };
+}
+
+export function WordPronunciationHighlight({
+  resultJson,
+  fallbackTranscript = '',
+  showCleanBadge = false,
+}: {
+  resultJson?: {
+    dialogue?: { turns?: DialogueTurn[] };
+    turns?: DialogueTurn[];
+    student?: { no_valid_speech?: boolean };
+  } | null;
+  fallbackTranscript?: string;
+  showCleanBadge?: boolean;
+}) {
+  const turns = (resultJson?.dialogue?.turns || resultJson?.turns || []).filter(
+    (t) => t && t.role !== 'teacher',
+  );
+  const { words, wordsStatusMap, feedbackItems, hasScoredTurn } =
+    extractPronunciationFeedback(turns);
 
   if (words.length === 0 && !fallbackTranscript.trim()) return null;
-
-  const wordsStatusMap = new Map<string, 'warning' | 'bad'>();
-  const tips: Array<{ key: string; contrast: string; word?: string; tip?: string }> = [];
-  const seen = new Set<string>();
-  for (const p of badPhonemes) {
-    const targetIpa = p.target_ipa || (p.phoneme ? `/${p.phoneme}/` : '');
-    const actualIpa = p.actual_ipa || '';
-    const contrast = actualIpa && actualIpa !== targetIpa ? `${targetIpa} → ${actualIpa}` : targetIpa;
-    const dedup = `${contrast}_${p.word || ''}`;
-    if (seen.has(dedup)) continue;
-    seen.add(dedup);
-    if (p.word) {
-      const wKey = p.word.toLowerCase().replace(/[^a-z0-9]/g, '');
-      const sev: 'warning' | 'bad' = p.severity === 'critical' || p.severity === 'bad' ? 'bad' : 'warning';
-      if (!wordsStatusMap.has(wKey) || sev === 'bad') wordsStatusMap.set(wKey, sev);
-    }
-    tips.push({ key: dedup, contrast, word: p.word, tip: p.articulatory_tip || p.tip || p.rule_name_vi || '' });
-  }
 
   const displayWords: WordDetailItem[] =
     words.length > 0
@@ -284,39 +324,326 @@ export function WordPronunciationHighlight({
 
   return (
     <div className="space-y-2">
-      <div className="flex flex-wrap gap-1.5 text-sm leading-relaxed">
+      <div className="word-token-stream !my-0">
         {displayWords.map((wd, idx) => {
           const wKey = (wd.word || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          const st = wordsStatusMap.get(wKey) || wd.status || 'good';
-          const cls =
-            st === 'bad'
-              ? 'bg-rose-100 text-rose-800 border-rose-300 font-semibold'
-              : st === 'warning'
-                ? 'bg-amber-100 text-amber-800 border-amber-300 font-medium'
-                : 'text-slate-800 border-transparent';
+          const fbStatus = wordsStatusMap.get(wKey);
+          const status = fbStatus || wd.status || 'good';
+          const titleText = `${wd.word}${wd.word_ipa ? ` · ${wd.word_ipa}` : ''}${
+            status === 'good' ? ' (Phát âm đạt chuẩn)' : ' (Có âm vị cần lưu ý)'
+          }`;
           return (
-            <span
-              key={idx}
-              title={wd.word_ipa || undefined}
-              className={`inline-block rounded border px-1 py-0.5 ${cls}`}
-            >
-              {wd.word}
-            </span>
+            <div key={idx} className={`word-token ${status}`} title={titleText}>
+              <span className="word-text">{wd.word}</span>
+              {wd.word_ipa && <span className="word-ipa">{wd.word_ipa}</span>}
+            </div>
           );
         })}
       </div>
-      {tips.length > 0 && (
-        <div className="flex flex-wrap gap-1.5 pt-0.5">
-          {tips.slice(0, 6).map((t) => (
-            <span
-              key={t.key}
-              title={t.tip || undefined}
-              className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-800"
-            >
-              {t.word ? <strong className="font-semibold">{t.word}:</strong> : null}
-              <span className="font-mono">{t.contrast}</span>
+
+      {feedbackItems.length > 0 ? (
+        <div className="clean-feedback-box mt-2.5">
+          <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase text-amber-800">
+            <Waves className="size-3.5" />
+            Gợi ý sửa phát âm ({feedbackItems.length})
+          </div>
+          <div className="space-y-1.5 text-xs text-slate-700">
+            {feedbackItems.map((fi, fIdx) => (
+              <div key={fIdx} className="flex flex-wrap items-center gap-1.5">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span className="font-bold text-slate-900">{fi.contrast}</span>
+                {fi.word && (
+                  <span>
+                    trong <strong>&ldquo;{fi.word}&rdquo;</strong>
+                  </span>
+                )}
+                {fi.ruleName && <span className="rule-tag">{fi.ruleName}</span>}
+                {fi.tipText && <span className="italic text-slate-600">— {fi.tipText}</span>}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        showCleanBadge &&
+        hasScoredTurn &&
+        !resultJson?.student?.no_valid_speech && (
+          <div className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/75 px-2.5 py-1.5 text-xs text-emerald-800">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+            <span>Phát âm rõ ràng, chưa phát hiện lỗi âm vị đáng lưu ý.</span>
+          </div>
+        )
+      )}
+    </div>
+  );
+}
+
+export interface PracticeAnswerFeedbackBlockProps {
+  resultJson?: AssessmentResultJson | null;
+  fallbackTranscript?: string;
+  taskType?: string | null;
+  scoreGrammar?: number | null;
+  scoreContext?: number | null;
+  scoreLexical?: number | null;
+  showTranscriptLabel?: boolean;
+}
+
+export function PracticeAnswerFeedbackBlock({
+  resultJson,
+  fallbackTranscript = '',
+  taskType,
+  scoreGrammar,
+  scoreContext,
+  scoreLexical,
+  showTranscriptLabel = false,
+}: PracticeAnswerFeedbackBlockProps) {
+  const aiEval = resultJson?.llm_eval || resultJson?.ai_eval || null;
+  const noValidSpeech = Boolean(resultJson?.student?.no_valid_speech);
+  const isReadAloud =
+    taskType === 'read_aloud' ||
+    (taskType == null &&
+      scoreGrammar == null &&
+      scoreContext == null &&
+      scoreLexical == null &&
+      aiEval?.score_grammar == null &&
+      aiEval?.score_context == null &&
+      aiEval?.score_lexical == null);
+  const isFallback = Boolean(aiEval?.is_fallback);
+  const grammarErrors = aiEval?.grammar_errors || [];
+  const commTips = Array.isArray(aiEval?.communication_tips)
+    ? aiEval.communication_tips.map((t) => String(t || '').trim()).filter(Boolean)
+    : [];
+  const otfTips = Array.isArray(resultJson?.overall_transformer_feedback?.tips)
+    ? resultJson.overall_transformer_feedback.tips.map((t) => String(t || '').trim()).filter(Boolean)
+    : [];
+
+  const studentTurns = (resultJson?.dialogue?.turns || resultJson?.turns || []).filter(
+    (t) => t && t.role !== 'teacher',
+  );
+  const hasTranscriptSection = Boolean(fallbackTranscript.trim() || studentTurns.length > 0);
+  const hasPhonemeTips = extractPronunciationFeedback(studentTurns).feedbackItems.length > 0;
+  const summaryText =
+    aiEval?.feedback_summary ||
+    (noValidSpeech && resultJson?.student?.message ? resultJson.student.message : '');
+
+  return (
+    <div className="space-y-3">
+      {hasTranscriptSection && (
+        <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-3">
+          {showTranscriptLabel && (
+            <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+              <MessageSquareQuote className="h-3.5 w-3.5 text-blue-600" />
+              Nội dung bạn đã nói (kèm phiên âm IPA &amp; lỗi phát âm):
+            </div>
+          )}
+          <WordPronunciationHighlight
+            resultJson={resultJson}
+            fallbackTranscript={fallbackTranscript}
+            showCleanBadge
+          />
+        </div>
+      )}
+
+      {summaryText && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
+              <Award className="h-4 w-4 text-amber-600" />
+              Nhận xét AI
             </span>
-          ))}
+            {aiEval && !isFallback && !noValidSpeech ? (
+              <span className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700">
+                <CheckCircle2 className="size-3" />
+                Nhận xét chi tiết
+              </span>
+            ) : isFallback ? (
+              <span className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                <Cpu className="size-3" />
+                Đánh giá tự động (dự phòng)
+              </span>
+            ) : null}
+          </div>
+          <SafeSummaryLines text={summaryText} />
+          {isFallback && aiEval?.fallback_reason && (
+            <p className="text-[11px] text-amber-800/80">
+              Không kết nối được máy chủ nhận xét AI chi tiết ({aiEval.fallback_reason}).
+            </p>
+          )}
+        </div>
+      )}
+
+      {grammarErrors.length > 0 ? (
+        <div className="space-y-2">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-amber-700">
+            <AlertTriangle className="h-4 w-4" />
+            <span>Các điểm ngữ pháp &amp; cấu trúc cần sửa ({grammarErrors.length}):</span>
+          </div>
+          <div className="space-y-2">
+            {grammarErrors.map((ge, idx) => (
+              <div
+                key={idx}
+                className="rounded-xl border border-slate-200 bg-white p-3 text-xs space-y-1.5 shadow-sm"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 font-semibold text-rose-700">
+                    Lỗi {idx + 1}
+                  </span>
+                  <span className="font-mono text-rose-600 line-through">
+                    &ldquo;{ge.error_text}&rdquo;
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5 text-slate-400" />
+                  <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700">
+                    Sửa chuẩn
+                  </span>
+                  <span className="font-mono font-bold text-emerald-700">
+                    &ldquo;{ge.fix}&rdquo;
+                  </span>
+                </div>
+                {ge.explanation && (
+                  <div className="border-l-2 border-amber-400 pl-2.5 text-slate-600">
+                    {ge.explanation}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : !isReadAloud && aiEval && !isFallback && !noValidSpeech ? (
+        <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+          <span>
+            <strong>Ngữ pháp đạt chuẩn:</strong> Câu trả lời kiểm soát cấu trúc ngữ pháp tốt.
+          </span>
+        </div>
+      ) : null}
+
+      {aiEval?.better_expression && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3">
+          <div className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-emerald-800">
+            <MessageSquareQuote className="h-4 w-4" />
+            Gợi ý diễn đạt tự nhiên hơn
+          </div>
+          <div className="border-l-2 border-emerald-500 pl-3 text-xs italic text-slate-700">
+            &ldquo;{aiEval.better_expression}&rdquo;
+          </div>
+        </div>
+      )}
+
+      {commTips.length > 0 && (
+        <div className="rounded-xl border border-sky-200 bg-sky-50/65 p-3">
+          <div className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-sky-800">
+            <Lightbulb className="h-4 w-4" />
+            Lời khuyên cải thiện &amp; phản xạ
+          </div>
+          <ul className="list-disc space-y-1 pl-5 text-xs text-slate-700">
+            {commTips.map((tip, idx) => (
+              <li key={idx}>{tip}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {otfTips.length > 0 && !hasPhonemeTips && (
+        <div className="clean-feedback-box">
+          <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold uppercase text-amber-800">
+            <Waves className="size-4" />
+            Gợi ý cải thiện phát âm
+          </div>
+          <ul className="space-y-1 text-xs text-slate-700">
+            {otfTips.map((tip, idx) => (
+              <li key={idx} className="flex items-start gap-2">
+                <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                <span>{tip}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function PracticeSessionPronunciationSummary({
+  items,
+}: {
+  items: Array<{ label: string; resultJson?: AssessmentResultJson | null }>;
+}) {
+  const agg = new Map<
+    string,
+    { item: PronunciationFeedbackItem; count: number; labels: string[] }
+  >();
+  let fallbackCount = 0;
+
+  for (const entry of items) {
+    const aiEval = entry.resultJson?.llm_eval || entry.resultJson?.ai_eval;
+    if (aiEval?.is_fallback) fallbackCount += 1;
+
+    const studentTurns = (entry.resultJson?.dialogue?.turns || entry.resultJson?.turns || []).filter(
+      (t) => t && t.role !== 'teacher',
+    );
+    const { feedbackItems } = extractPronunciationFeedback(studentTurns);
+    const seenInEntry = new Set<string>();
+    for (const fi of feedbackItems) {
+      const existing = agg.get(fi.key);
+      if (existing) {
+        if (!seenInEntry.has(fi.key)) {
+          existing.count += 1;
+          existing.labels.push(entry.label);
+        }
+        if (!existing.item.tipText && fi.tipText) existing.item.tipText = fi.tipText;
+        if (!existing.item.ruleName && fi.ruleName) existing.item.ruleName = fi.ruleName;
+      } else {
+        agg.set(fi.key, {
+          item: { ...fi },
+          count: 1,
+          labels: [entry.label],
+        });
+      }
+      seenInEntry.add(fi.key);
+    }
+  }
+
+  const topPhonemeErrors = Array.from(agg.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 8);
+
+  if (topPhonemeErrors.length === 0 && fallbackCount === 0) return null;
+
+  return (
+    <div className="section-card space-y-3">
+      {topPhonemeErrors.length > 0 && (
+        <div className="clean-feedback-box space-y-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold uppercase text-amber-800">
+            <Waves className="size-4" />
+            Tổng hợp điểm phát âm cần ưu tiên luyện tập ({topPhonemeErrors.length})
+          </div>
+          <div className="space-y-1.5 text-xs text-slate-700">
+            {topPhonemeErrors.map(({ item, labels }) => (
+              <div key={item.key} className="flex flex-wrap items-center gap-1.5">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span className="font-bold text-slate-900">{item.contrast}</span>
+                {item.word && (
+                  <span>
+                    trong <strong>&ldquo;{item.word}&rdquo;</strong>
+                  </span>
+                )}
+                {item.ruleName && <span className="rule-tag">{item.ruleName}</span>}
+                {item.tipText && <span className="italic text-slate-600">— {item.tipText}</span>}
+                <span className="rounded-md border border-amber-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                  {labels.join(', ')}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {fallbackCount > 0 && (
+        <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900">
+          <Cpu className="h-4 w-4 shrink-0 text-amber-700" />
+          <span>
+            Có <strong>{fallbackCount}</strong> câu đang dùng nhận xét tự động dự phòng do kết nối AI
+            tạm gián đoạn.
+          </span>
         </div>
       )}
     </div>
@@ -341,45 +668,12 @@ function renderTurnBubble(
   const fcVal = sc?.fc ?? sc?.score_fluency_coherence ?? sc?.context;
   const lrVal = sc?.lr ?? sc?.score_lexical ?? sc?.lexical;
   const graVal = sc?.gra ?? sc?.score_grammar ?? sc?.grammar;
-  const badPhonemes = (turn.errors?.phonemes || []).filter(
-    (p) => p.is_suspicious || (p.error_probability !== undefined && p.error_probability >= 0.5),
-  );
-
-  const wordsWithFeedback = new Map<string, 'warning' | 'bad'>();
-  const feedbackItems: Array<{
-    contrast: string;
-    word?: string;
-    ruleName?: string;
-    tipText?: string;
-  }> = [];
-  const seen = new Set<string>();
-
-  for (const p of badPhonemes) {
-    const targetIpa = p.target_ipa || (p.phoneme ? `/${p.phoneme}/` : '');
-    const actualIpa = p.actual_ipa || '';
-    const contrast =
-      actualIpa && actualIpa !== targetIpa ? `${targetIpa} → ${actualIpa}` : targetIpa;
-    const ruleName = p.rule_name_vi ? p.rule_name_vi.split('(')[0].trim() : '';
-    const tipText = p.articulatory_tip || p.tip || '';
-    const dedupKey = `${contrast}_${p.word || ''}`;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-
-    if (p.word) {
-      const wKey = p.word.toLowerCase().replace(/[^a-z0-9]/g, '');
-      const sev: 'warning' | 'bad' =
-        p.severity === 'critical' || p.severity === 'bad' ? 'bad' : 'warning';
-      if (!wordsWithFeedback.has(wKey) || sev === 'bad') {
-        wordsWithFeedback.set(wKey, sev);
-      }
-    }
-
-    feedbackItems.push({ contrast, word: p.word, ruleName, tipText });
-  }
+  const { words: rawWords, wordsStatusMap: wordsWithFeedback, feedbackItems } =
+    extractPronunciationFeedback([turn]);
 
   const words: WordDetailItem[] =
-    turn.words_detail && turn.words_detail.length > 0
-      ? turn.words_detail
+    rawWords.length > 0
+      ? rawWords
       : (turn.transcript || '')
           .split(/\s+/)
           .filter(Boolean)

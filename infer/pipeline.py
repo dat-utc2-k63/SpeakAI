@@ -2618,9 +2618,19 @@ class SpeakingPipeline:
             "turns": [_serialize_dialogue_turn(s, role="student") for s in sentences],
         }
 
+        combined_errors: Dict[str, List[dict]] = {"phonemes": [], "words": []}
+        for s in sentences:
+            if not s.get("scored"):
+                continue
+            errs = s.get("errors") or {}
+            if isinstance(errs, dict):
+                combined_errors["phonemes"].extend(errs.get("phonemes") or [])
+                combined_errors["words"].extend(errs.get("words") or [])
+        has_combined_errors = bool(combined_errors["phonemes"] or combined_errors["words"])
+
         overall_tf = PronunciationScorer.generate_transformer_feedback(
             scores_pronunciation=student_data.get("scores", {}),
-            errors_pronunciation=None,
+            errors_pronunciation=combined_errors if has_combined_errors else None,
             transcript=student_data.get("transcript", ""),
         )
 

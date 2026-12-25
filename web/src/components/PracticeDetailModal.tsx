@@ -2,23 +2,22 @@
 
 import React, { useEffect, useState } from 'react';
 import {
-  AlertCircle,
-  ArrowRight,
   Award,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
   ExternalLink,
-  Lightbulb,
   Loader2,
   MessageSquareHeart,
-  MessageSquareQuote,
   MicOff,
   PencilLine,
   Volume2,
 } from 'lucide-react';
-import { WordPronunciationHighlight } from './AiFeedbackBlocks';
+import {
+  PracticeAnswerFeedbackBlock,
+  PracticeSessionPronunciationSummary,
+} from './AiFeedbackBlocks';
 import { Modal } from './ui/Modal';
 import { IeltsCriteriaList, ScoreRingGauge, SkillRadarChart } from './ui/AnalyticsCharts';
 import { calculateBandScore, fetchSessionDetail, submitTeacherReview } from '@/lib/practice';
@@ -328,6 +327,13 @@ export function PracticeDetailModal({
             </div>
           )}
 
+          <PracticeSessionPronunciationSummary
+            items={(detail.answers || []).map((a, idx) => ({
+              label: `Câu ${a.question?.order_num || idx + 1}`,
+              resultJson: a.result_json,
+            }))}
+          />
+
           <div className="space-y-3">
             <h4 className="flex items-center gap-2 text-sm font-bold text-slate-900">
               <ClipboardCheck className="h-4 w-4 text-blue-600" />
@@ -336,7 +342,6 @@ export function PracticeDetailModal({
 
             {(detail.answers || []).map((a, idx) => {
               const aiEval = a.result_json?.llm_eval;
-              const errors = aiEval?.grammar_errors || [];
               const gramScore = a.score_grammar ?? aiEval?.score_grammar ?? null;
               const ctxScore = a.score_context ?? aiEval?.score_context ?? null;
               const lexScore = a.score_lexical ?? aiEval?.score_lexical ?? null;
@@ -391,66 +396,15 @@ export function PracticeDetailModal({
                     </div>
                   </div>
 
-                  {(a.transcript || a.result_json?.dialogue?.turns?.length) && (
-                    <div className="rounded-xl border border-slate-200 bg-slate-50/75 p-3">
-                      <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-500">
-                        <MessageSquareQuote className="h-3.5 w-3.5 text-blue-600" />
-                        Nội dung bạn đã nói (nhấn màu theo độ chuẩn âm vị):
-                      </div>
-                      <WordPronunciationHighlight
-                        resultJson={a.result_json}
-                        fallbackTranscript={a.transcript || ''}
-                      />
-                    </div>
-                  )}
-
-                  {aiEval?.feedback_summary && (
-                    <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
-                      <div className="mb-1 flex items-center gap-1.5 text-xs font-semibold text-amber-800">
-                        <Lightbulb className="size-3.5" />
-                        Nhận xét chi tiết:
-                      </div>
-                      <p className="text-xs leading-relaxed text-slate-700">
-                        {aiEval.feedback_summary}
-                      </p>
-                    </div>
-                  )}
-
-                  {errors.length > 0 && (
-                    <div className="rounded-xl border border-rose-200 bg-rose-50/80 p-3 space-y-2">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-rose-700">
-                        <AlertCircle className="h-3.5 w-3.5" />
-                        Lỗi ngữ pháp ({errors.length}):
-                      </div>
-                      {errors.map((err, eIdx) => (
-                        <div
-                          key={eIdx}
-                          className="border-l-2 border-rose-400 pl-2.5 text-xs space-y-0.5"
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-rose-600 line-through">{err.error_text}</span>
-                            <ArrowRight className="h-3 w-3 text-slate-400" />
-                            <span className="font-bold text-emerald-700">{err.fix}</span>
-                          </div>
-                          {err.explanation && (
-                            <div className="text-slate-600">{err.explanation}</div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {aiEval?.better_expression && (
-                    <div className="rounded-xl border border-sky-200 bg-sky-50/80 p-3">
-                      <div className="mb-1 flex items-center gap-1.5 text-xs font-bold text-sky-800">
-                        <Lightbulb className="h-3.5 w-3.5" />
-                        Gợi ý diễn đạt tự nhiên hơn:
-                      </div>
-                      <p className="text-xs italic text-slate-700">
-                        &ldquo;{aiEval.better_expression}&rdquo;
-                      </p>
-                    </div>
-                  )}
+                  <PracticeAnswerFeedbackBlock
+                    resultJson={a.result_json}
+                    fallbackTranscript={a.transcript || ''}
+                    taskType={a.question?.task_type}
+                    scoreGrammar={gramScore}
+                    scoreContext={ctxScore}
+                    scoreLexical={lexScore}
+                    showTranscriptLabel
+                  />
 
                   {a.audio_url ? (
                     <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3">

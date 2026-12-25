@@ -87,6 +87,7 @@ export async function GET(
               'order_num', q.order_num,
               'part_title', q.part_title,
               'question_text', q.question_text,
+              'task_type', q.task_type,
               'prep_time', q.prep_time,
               'response_time', q.response_time
             ) AS question

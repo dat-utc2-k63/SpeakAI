@@ -158,7 +158,7 @@ async function callAiProxy({ action, messages, temperature = 0.0, gpuUrlFallback
 function buildExaminerSystemPrompt(taskType = ''): string {
   if (taskType === 'read_aloud') {
     return `Giám khảo Read Aloud (PR đã đo sẵn, không chấm lại điểm/ngữ pháp). Trả JSON:
-{"feedback_summary":"<1-2 câu VI nhận xét ngắt nghỉ, trọng âm, ngữ điệu>"}`;
+{"feedback_summary":"<2-3 câu VI nhận xét cụ thể điểm tốt và điểm cần cải thiện về ngắt nghỉ, trọng âm, ngữ điệu>","communication_tips":["<1-2 gợi ý luyện đọc cụ thể, ngắn gọn>"]}`;
   }
 
   return `Giám khảo IELTS Speaking chính thức (thang điểm thật 1.0-9.0, 1 chữ số thập phân; PR đã đo sẵn, không tính score_total).
@@ -172,7 +172,7 @@ Mốc điểm IELTS Speaking thật:
 - 6.5-7.5 (B2+-C1): triển khai ý dài tự nhiên, từ vựng linh hoạt, nhiều câu phức chính xác.
 - 8.0-9.0 (C1+-C2): trôi chảy, tự nhiên, chính xác gần như bản xứ.
 grammar_errors: chỉ trích nguyên văn lỗi văn nói có thật trong A (không có lỗi -> []). Trả JSON:
-{"fc":<1.0-9.0>,"lr":<1.0-9.0>,"gra":<1.0-9.0>,"relevance_level":"too_short"|"irrelevant"|"partially_relevant"|"relevant"|"excellent","grammar_errors":[{"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"feedback_summary":"<1-2 câu VI>","better_expression":"<1 câu mẫu nâng cao>"}`;
+{"fc":<1.0-9.0>,"lr":<1.0-9.0>,"gra":<1.0-9.0>,"relevance_level":"too_short"|"irrelevant"|"partially_relevant"|"relevant"|"excellent","grammar_errors":[{"error_text":"...","fix":"...","explanation":"<ngắn VI>"}],"feedback_summary":"<2-3 câu VI nhận xét cụ thể điểm mạnh, độ trôi chảy/ngập ngừng, từ vựng và cấu trúc câu>","better_expression":"<1 câu mẫu tự nhiên, nâng band hơn>","communication_tips":["<1-2 lời khuyên cụ thể để cải thiện câu trả lời>"]}`;
 }
 
 export function getTaskSpecificRubric(taskType = ''): string {
@@ -601,6 +601,13 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
       );
     }
 
+    const communicationTips = Array.isArray(parsed.communication_tips)
+      ? parsed.communication_tips
+          .map((t) => String(t || '').trim())
+          .filter(Boolean)
+          .slice(0, 3)
+      : [];
+
     return {
       score_total: scoreTotal,
       score_pronunciation: rawPronTotal,
@@ -615,6 +622,7 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
           : filterSpokenGrammarErrors(parsed.grammar_errors),
       feedback_summary: String(parsed.feedback_summary || 'Đã hoàn thành phân tích câu trả lời.'),
       better_expression: String(parsed.better_expression || ''),
+      communication_tips: communicationTips,
       is_fallback: false,
       model_used: usedModel,
     };

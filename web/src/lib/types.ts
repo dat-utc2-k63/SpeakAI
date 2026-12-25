@@ -292,6 +292,7 @@ export interface PracticeAnswerRecord {
     order_num?: number;
     part_title?: string | null;
     question_text?: string;
+    task_type?: string | null;
     prep_time?: number;
     response_time?: number;
   } | null;
